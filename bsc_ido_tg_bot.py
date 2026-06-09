@@ -25,15 +25,19 @@ import logging
 import os
 import re
 import sqlite3
+import sys
 import time
+from contextlib import contextmanager
+from functools import lru_cache
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import Callable, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from dotenv import load_dotenv
 from telegram import BotCommand, Update
 from telegram.constants import ParseMode
+from telegram.error import RetryAfter, TimedOut, NetworkError, TelegramError
 from telegram.ext import Application, ApplicationBuilder, CommandHandler, ContextTypes
 from web3 import Web3
 from web3.exceptions import Web3RPCError
@@ -45,14 +49,73 @@ load_dotenv()
 # =========================
 # 配置
 # =========================
+def _env_int(name: str, default: int, *, minimum: Optional[int] = None) -> int:
+    """安全解析整型环境变量；非法值回退默认值并打印告警，避免启动期崩溃。"""
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        value = default
+    else:
+        try:
+            value = int(raw.strip())
+        except ValueError:
+            print(f"[config] 环境变量 {name}={raw!r} 不是合法整数，回退为 {default}", file=sys.stderr)
+            value = default
+    if minimum is not None and value < minimum:
+        print(f"[config] 环境变量 {name}={value} 小于下限 {minimum}，已修正", file=sys.stderr)
+        value = minimum
+    return value
+
+
+def _parse_user_ids(raw: str) -> "set[int]":
+    """容错解析白名单用户 ID，忽略非数字项而非直接崩溃。"""
+    out: set[int] = set()
+    for item in (raw or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            out.add(int(item))
+        except ValueError:
+            print(f"[config] ALLOWED_USERS 含非法用户 ID：{item!r}，已忽略", file=sys.stderr)
+    return out
+
+
+def _redact_url(url: str) -> str:
+    """对 RPC URL 做脱敏，避免在日志/状态消息中泄露密钥（query 与路径末段中的 key）。"""
+    if not url:
+        return url
+    try:
+        from urllib.parse import urlsplit, urlunsplit
+
+        parts = urlsplit(url)
+        netloc = parts.netloc
+        # 隐藏 path 中疑似 api-key 的末段（长度较长的十六进制/随机串）
+        path = parts.path
+        segs = path.split("/")
+        if segs and len(segs[-1]) >= 16:
+            segs[-1] = "***"
+            path = "/".join(segs)
+        query = "***" if parts.query else ""
+        return urlunsplit((parts.scheme, netloc, path, query, ""))
+    except Exception:
+        return url
+
+
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-BSC_RPC_URL = os.getenv("BSC_RPC_URL", "")
+# 支持多个 RPC（逗号分隔），自动故障转移；BSC_RPC_URL 为兼容旧配置的别名
+_raw_rpcs = os.getenv("BSC_RPC_URLS", "") or os.getenv("BSC_RPC_URL", "")
+BSC_RPC_URLS: List[str] = [u.strip() for u in _raw_rpcs.split(",") if u.strip()]
+BSC_RPC_URL = BSC_RPC_URLS[0] if BSC_RPC_URLS else ""
 DB_PATH = os.getenv("DB_PATH", "watchers.db")
-SCAN_INTERVAL = int(os.getenv("SCAN_INTERVAL", "180"))
-CONFIRMATIONS = int(os.getenv("CONFIRMATIONS", "2"))
-BLOCK_CHUNK = int(os.getenv("BLOCK_CHUNK", "200"))
-DEFAULT_LOOKBACK = int(os.getenv("DEFAULT_LOOKBACK", "0"))
+SCAN_INTERVAL = _env_int("SCAN_INTERVAL", 180, minimum=1)
+CONFIRMATIONS = _env_int("CONFIRMATIONS", 2, minimum=0)
+BLOCK_CHUNK = _env_int("BLOCK_CHUNK", 200, minimum=1)
+DEFAULT_LOOKBACK = _env_int("DEFAULT_LOOKBACK", 0, minimum=0)
+RPC_TIMEOUT = _env_int("RPC_TIMEOUT", 30, minimum=1)
+RPC_MAX_RETRIES = _env_int("RPC_MAX_RETRIES", 3, minimum=1)
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+# 调试命令 /debugtx 默认关闭，避免向用户暴露内部细节
+ENABLE_DEBUG_CMD = os.getenv("ENABLE_DEBUG_CMD", "0").strip().lower() in ("1", "true", "on", "yes")
 
 BSCSCAN_TX = os.getenv("BSCSCAN_TX", "https://bscscan.com/tx/")
 BSCSCAN_ADDRESS = os.getenv("BSCSCAN_ADDRESS", "https://bscscan.com/address/")
@@ -60,8 +123,11 @@ GROUP_LINK = os.getenv("GROUP_LINK", "https://t.me/xiaoc236")
 GROUP_NAME = os.getenv("GROUP_NAME", "小C聊天群")
 
 # 白名单用户 ID（逗号分隔），为空则不限制
-_raw_whitelist = os.getenv("ALLOWED_USERS", "")
-ALLOWED_USERS: set[int] = {int(x.strip()) for x in _raw_whitelist.split(",") if x.strip()}
+ALLOWED_USERS: set[int] = _parse_user_ids(os.getenv("ALLOWED_USERS", ""))
+
+# 链上时间戳合法区间（2017-01-01 ~ 2040-01-01 的 unix 秒）
+TS_MIN = 1483228800
+TS_MAX = 2208988800
 
 # 事件签名
 NEW_IDO_EVENT = "NewIDOContract(address)"
@@ -90,16 +156,63 @@ def ensure_parent_dir(file_path: str) -> None:
 
 if not BOT_TOKEN:
     raise RuntimeError("缺少 BOT_TOKEN 环境变量")
-if not BSC_RPC_URL:
-    raise RuntimeError("缺少 BSC_RPC_URL 环境变量")
+if not BSC_RPC_URLS:
+    raise RuntimeError("缺少 BSC_RPC_URL / BSC_RPC_URLS 环境变量")
 
 ensure_parent_dir(DB_PATH)
 
-w3 = Web3(Web3.HTTPProvider(BSC_RPC_URL, request_kwargs={"timeout": 30}))
-if w3.is_connected():
-    logger.info("BSC RPC 连接成功: %s", BSC_RPC_URL)
+
+def _make_w3(url: str) -> Web3:
+    return Web3(Web3.HTTPProvider(url, request_kwargs={"timeout": RPC_TIMEOUT}))
+
+
+# 多 RPC 故障转移：维护一个 provider 列表与当前索引
+_w3_pool: List[Web3] = [_make_w3(u) for u in BSC_RPC_URLS]
+_w3_index = 0
+w3 = _w3_pool[_w3_index]
+
+
+def _rotate_provider() -> None:
+    """切换到下一个可用的 RPC（仅在配置了多个时有意义）。"""
+    global _w3_index, w3
+    if len(_w3_pool) <= 1:
+        return
+    _w3_index = (_w3_index + 1) % len(_w3_pool)
+    w3 = _w3_pool[_w3_index]
+    logger.warning("已切换 RPC 节点 -> %s", _redact_url(BSC_RPC_URLS[_w3_index]))
+
+
+def rpc_call(fn: Callable, *args, retries: Optional[int] = None, **kwargs):
+    """
+    对链上 RPC 调用做重试 + 指数退避 + 多节点故障转移。
+    fn 接收当前 w3（通过闭包/全局），失败时旋转节点重试。
+    """
+    attempts = retries if retries is not None else RPC_MAX_RETRIES
+    last_exc: Optional[Exception] = None
+    for attempt in range(attempts):
+        try:
+            return fn(*args, **kwargs)
+        except Exception as e:  # noqa: BLE001 - 统一在上层判定是否致命
+            last_exc = e
+            if attempt < attempts - 1:
+                backoff = min(2 ** attempt, 8)
+                logger.warning(
+                    "RPC 调用失败（第 %d/%d 次），%ss 后重试：%s",
+                    attempt + 1, attempts, backoff, str(e)[:160],
+                )
+                time.sleep(backoff)
+                _rotate_provider()
+    assert last_exc is not None
+    raise last_exc
+
+
+if _w3_pool[0].is_connected():
+    logger.info("BSC RPC 连接成功: %s", _redact_url(BSC_RPC_URL))
 else:
-    logger.warning("BSC RPC 暂时无法连接，机器人将继续启动，RPC 恢复后自动工作: %s", BSC_RPC_URL)
+    logger.warning(
+        "BSC RPC 暂时无法连接，机器人将继续启动，RPC 恢复后自动工作: %s",
+        _redact_url(BSC_RPC_URL),
+    )
 
 
 # =========================
@@ -120,14 +233,23 @@ class Watcher:
 # =========================
 # DB 层
 # =========================
-def db_conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
+@contextmanager
+def db_conn() -> Iterator[sqlite3.Connection]:
+    """打开连接并在退出时提交+关闭，避免连接泄漏；设置 busy_timeout 缓解锁竞争。"""
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
-    return conn
+    conn.execute("PRAGMA busy_timeout = 5000")
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def init_db() -> None:
     with db_conn() as conn:
+        # WAL 模式提升读写并发，缓解 job 扫描与命令处理同时写库时的 database is locked
+        conn.execute("PRAGMA journal_mode = WAL")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS watchers (
@@ -346,8 +468,13 @@ def get_stats(chat_id: int) -> dict:
                WHERE w.chat_id = ?""",
             (chat_id,),
         ).fetchone()["c"]
-        # processed_events 总记录数
-        total_events = conn.execute("SELECT COUNT(*) AS c FROM processed_events").fetchone()["c"]
+        # 当前聊天的 processed_events 记录数（按 chat 隔离，避免泄露跨聊天总量）
+        total_events = conn.execute(
+            """SELECT COUNT(*) AS c FROM processed_events pe
+               JOIN watchers w ON pe.watcher_id = w.id
+               WHERE w.chat_id = ?""",
+            (chat_id,),
+        ).fetchone()["c"]
         # 最早/最晚扫描区块
         block_row = conn.execute(
             "SELECT MIN(last_scanned_block) AS min_b, MAX(last_scanned_block) AS max_b FROM watchers WHERE chat_id = ? AND enabled = 1",
@@ -470,22 +597,35 @@ async def check_admin(update: Update) -> bool:
 # 链上逻辑
 # =========================
 def get_latest_block() -> int:
-    return int(w3.eth.block_number)
+    return int(rpc_call(lambda: w3.eth.block_number))
 
 
 def get_logs_for_address(address: str, from_block: int, to_block: int) -> list:
-    return w3.eth.get_logs(
-        {
-            "fromBlock": from_block,
-            "toBlock": to_block,
-            "address": checksum_address(address),
-            "topics": [NEW_IDO_TOPIC],
-        }
+    return get_logs_for_addresses([address], from_block, to_block)
+
+
+def get_logs_for_addresses(addresses: Sequence[str], from_block: int, to_block: int) -> list:
+    """
+    一次性查询多个地址的 NewIDOContract 日志（eth_getLogs 支持地址数组）。
+    将 N 个地址的 N 次 RPC 合并为 1 次，显著降低扫描开销。
+    """
+    addr_list = [checksum_address(a) for a in addresses]
+    if not addr_list:
+        return []
+    return rpc_call(
+        lambda: w3.eth.get_logs(
+            {
+                "fromBlock": from_block,
+                "toBlock": to_block,
+                "address": addr_list if len(addr_list) > 1 else addr_list[0],
+                "topics": [NEW_IDO_TOPIC],
+            }
+        )
     )
 
 
 def get_receipt(tx_hash_hex: str):
-    return w3.eth.get_transaction_receipt(tx_hash_hex)
+    return rpc_call(lambda: w3.eth.get_transaction_receipt(tx_hash_hex))
 
 
 def _get_raw_transaction(tx_hash: str) -> Optional[dict]:
@@ -590,61 +730,75 @@ def _decode_abi_uint(data_hex: str) -> Optional[int]:
         return None
 
 
-def _call_string_method(address: str, selector: str) -> Optional[str]:
+def _eth_call_raw_hex(address: str, selector: str) -> Optional[str]:
+    """统一的 eth_call 包装：返回 hex 字符串，失败返回 None。"""
     try:
         out = w3.eth.call({"to": checksum_address(address), "data": selector})
-        if isinstance(out, (bytes, bytearray)):
-            data_hex = "0x" + bytes(out).hex()
-        else:
-            data_hex = str(out)
-        return _decode_abi_string(data_hex)
     except Exception:
         return None
+    if isinstance(out, (bytes, bytearray)):
+        return "0x" + bytes(out).hex()
+    return str(out)
+
+
+def _call_string_method(address: str, selector: str) -> Optional[str]:
+    data_hex = _eth_call_raw_hex(address, selector)
+    return _decode_abi_string(data_hex) if data_hex is not None else None
 
 
 def _call_address_method(address: str, selector: str) -> Optional[str]:
-    try:
-        out = w3.eth.call({"to": checksum_address(address), "data": selector})
-        if isinstance(out, (bytes, bytearray)):
-            data_hex = "0x" + bytes(out).hex()
-        else:
-            data_hex = str(out)
-        return _decode_abi_address(data_hex)
-    except Exception:
-        return None
+    data_hex = _eth_call_raw_hex(address, selector)
+    return _decode_abi_address(data_hex) if data_hex is not None else None
 
 
 def _call_uint_method(address: str, selector: str) -> Optional[int]:
-    try:
-        out = w3.eth.call({"to": checksum_address(address), "data": selector})
-        if isinstance(out, (bytes, bytearray)):
-            data_hex = "0x" + bytes(out).hex()
-        else:
-            data_hex = str(out)
-        return _decode_abi_uint(data_hex)
-    except Exception:
-        return None
+    data_hex = _eth_call_raw_hex(address, selector)
+    return _decode_abi_uint(data_hex) if data_hex is not None else None
+
+
+# ERC20 探测结果缓存，避免同一代币地址被反复 eth_call
+_erc20_cache: "dict[str, Tuple[bool, Optional[str]]]" = {}
+_ERC20_CACHE_MAX = 4096
 
 
 def _is_probable_erc20(address: str) -> Tuple[bool, Optional[str]]:
     # 返回：是否像 ERC20，和可读名称（优先 name，其次 symbol）
-    name = _call_string_method(address, _selector("name()"))
+    key = address.lower()
+    cached = _erc20_cache.get(key)
+    if cached is not None:
+        return cached
+    result: Tuple[bool, Optional[str]] = (False, None)
+    name = _call_string_method(address, SEL_NAME)
     if name:
-        return True, name
-    symbol = _call_string_method(address, _selector("symbol()"))
-    if symbol:
-        return True, f"({symbol})"
-    decimals = _call_uint_method(address, _selector("decimals()"))
-    if decimals is not None and 0 <= decimals <= 36:
-        return True, None
-    total_supply = _call_uint_method(address, _selector("totalSupply()"))
-    if total_supply is not None:
-        return True, None
-    return False, None
+        result = (True, name)
+    else:
+        symbol = _call_string_method(address, SEL_SYMBOL)
+        if symbol:
+            result = (True, f"({symbol})")
+        else:
+            decimals = _call_uint_method(address, SEL_DECIMALS)
+            if decimals is not None and 0 <= decimals <= 36:
+                result = (True, None)
+            else:
+                total_supply = _call_uint_method(address, SEL_TOTAL_SUPPLY)
+                if total_supply is not None:
+                    result = (True, None)
+    if len(_erc20_cache) >= _ERC20_CACHE_MAX:
+        _erc20_cache.clear()
+    _erc20_cache[key] = result
+    return result
 
 
+@lru_cache(maxsize=512)
 def _selector(signature: str) -> str:
     return "0x" + Web3.keccak(text=signature).hex()[:8]
+
+
+# 预计算常用 ERC20 selector，避免热路径上重复 keccak
+SEL_NAME = _selector("name()")
+SEL_SYMBOL = _selector("symbol()")
+SEL_DECIMALS = _selector("decimals()")
+SEL_TOTAL_SUPPLY = _selector("totalSupply()")
 
 
 def _extract_addresses_from_input(input_data: str) -> List[str]:
@@ -689,7 +843,7 @@ def _extract_timestamps_from_input(input_data: str) -> List[int]:
         except Exception:
             continue
         # 粗略过滤：2017-01-01 ~ 2040-01-01 的 unix 秒
-        if 1483228800 <= v <= 2208988800:
+        if TS_MIN <= v <= TS_MAX:
             out.append(v)
     return out
 
@@ -753,7 +907,7 @@ def _decode_create_ido_input(input_data: str) -> Tuple[List[str], List[int]]:
         except Exception:
             addrs.append(a)
 
-    ts = [x for x in raw_ts if 1483228800 <= x <= 2208988800]
+    ts = [x for x in raw_ts if TS_MIN <= x <= TS_MAX]
     return addrs, ts
 
 
@@ -905,12 +1059,12 @@ def extract_ido_extra_info(ido_address: str) -> Tuple[Optional[str], Optional[st
 
     for sel in start_selectors:
         start_ts = _call_uint_method(ido_address, sel)
-        if start_ts and 1483228800 <= start_ts <= 2208988800:
+        if start_ts and TS_MIN <= start_ts <= TS_MAX:
             break
         start_ts = None
     for sel in end_selectors:
         end_ts = _call_uint_method(ido_address, sel)
-        if end_ts and 1483228800 <= end_ts <= 2208988800:
+        if end_ts and TS_MIN <= end_ts <= TS_MAX:
             break
         end_ts = None
 
@@ -968,6 +1122,53 @@ def render_tx_extra_lines(
     return lines
 
 
+def build_bilingual_ido_message(
+    label: Optional[str],
+    token_address: Optional[str],
+    token_name: Optional[str],
+    start_ts: Optional[int],
+    end_ts: Optional[int],
+    tx_hash: str,
+) -> str:
+    """构造中英双语的 IDO 通知正文（通知推送与 /checktx 命中复用同一模板）。"""
+    tx_link_safe = html.escape(BSCSCAN_TX + tx_hash)
+    group_line = f"加入<a href=\"{html.escape(GROUP_LINK)}\">{html.escape(GROUP_NAME)}</a> 获取最新消息"
+
+    token_name_safe = html.escape(token_name) if token_name else None
+    token_addr_safe = html.escape(token_address) if token_address else None
+    start_str = html.escape(_fmt_ts_short(start_ts)) if start_ts else None
+    end_str = html.escape(_fmt_ts_short(end_ts)) if end_ts else None
+    label_safe = html.escape(label) if label else None
+
+    def section(title_with_label: str, title_plain: str, fields: Sequence[Tuple[str, Optional[str]]],
+                not_detected: str, tx_label: str) -> List[str]:
+        out = [f"<b>{label_safe}  {title_with_label}</b>" if label_safe else f"<b>{title_plain}</b>"]
+        for name, value in fields:
+            if value:
+                out.append(f"{name}{value}")
+        if not token_addr_safe and not token_name_safe:
+            out.append(not_detected)
+        out.append("")
+        out.append(f"{tx_label}{tx_link_safe}")
+        return out
+
+    cn = section(
+        "部署新的IDO合约", "部署新的IDO合约",
+        [("代币名称：", token_name_safe), ("代币合约：", token_addr_safe),
+         ("开始时间：", start_str), ("结束时间：", end_str)],
+        "代币信息：未解析到", "TX：",
+    )
+    en = section(
+        "New IDO Contract Deployed", "New IDO Contract Deployed",
+        [("Token Name: ", token_name_safe), ("Token Contract: ", token_addr_safe),
+         ("Start Time: ", start_str), ("End Time: ", end_str)],
+        "Token Info: Not detected", "TX: ",
+    )
+
+    parts = cn + ["", "———————————", ""] + en + ["", group_line]
+    return "\n".join(parts)
+
+
 def analyze_tx_match_for_chat(chat_id: int, tx_hash: str) -> Tuple[bool, str]:
     watchers = get_watchers_by_chat(chat_id)
     if not watchers:
@@ -1023,54 +1224,9 @@ def analyze_tx_match_for_chat(chat_id: int, tx_hash: str) -> Tuple[bool, str]:
                 first_watcher_label = w.label
                 break
 
-        token_name_safe = html.escape(token_name) if token_name else None
-        token_addr_safe = html.escape(token_address) if token_address else None
-        start_str = html.escape(_fmt_ts_short(start_ts)) if start_ts else None
-        end_str = html.escape(_fmt_ts_short(end_ts)) if end_ts else None
-        tx_link_safe = html.escape(tx_link)
-
-        # 中文
-        if first_watcher_label:
-            cn_title = f"<b>{html.escape(first_watcher_label)}  部署新的IDO合约</b>"
-        else:
-            cn_title = "<b>部署新的IDO合约</b>"
-        cn = [cn_title]
-        if token_name_safe:
-            cn.append(f"代币名称：{token_name_safe}")
-        if token_addr_safe:
-            cn.append(f"代币合约：{token_addr_safe}")
-        if start_str:
-            cn.append(f"开始时间：{start_str}")
-        if end_str:
-            cn.append(f"结束时间：{end_str}")
-        if not token_addr_safe and not token_name_safe:
-            cn.append("代币信息：未解析到")
-        cn.append("")
-        cn.append(f"TX：{tx_link_safe}")
-
-        # English
-        if first_watcher_label:
-            en_title = f"<b>{html.escape(first_watcher_label)}  New IDO Contract Deployed</b>"
-        else:
-            en_title = "<b>New IDO Contract Deployed</b>"
-        en = [en_title]
-        if token_name_safe:
-            en.append(f"Token Name: {token_name_safe}")
-        if token_addr_safe:
-            en.append(f"Token Contract: {token_addr_safe}")
-        if start_str:
-            en.append(f"Start Time: {start_str}")
-        if end_str:
-            en.append(f"End Time: {end_str}")
-        if not token_addr_safe and not token_name_safe:
-            en.append("Token Info: Not detected")
-        en.append("")
-        en.append(f"TX: {tx_link_safe}")
-
-        parts = cn + ["", "———————————", ""] + en
-        parts.append("")
-        parts.append(group_line)
-        return True, "\n".join(parts)
+        return True, build_bilingual_ido_message(
+            first_watcher_label, token_address, token_name, start_ts, end_ts, tx_hash
+        )
 
     watcher_addr_list = "\n".join(
         f"- <code>{html.escape(w.address)}</code>（{'启用' if w.enabled else '暂停'}）" for w in watchers[:20]
@@ -1133,6 +1289,9 @@ def help_text() -> str:
         "/resume 地址 - 恢复一个地址\n"
         "/checktx 交易哈希 - 检查某笔交易能否被当前聊天命中\n"
         "/history [N] - 查看最近 N 条 IDO 历史（默认10）\n"
+        "/stats - 查看当前聊天的统计信息\n"
+        "/admin on|off - 群内开关管理员模式（仅群管理员）\n"
+        "/cleanup - 清理已删除监控的孤儿记录\n"
         "/status - 查看机器人运行状态\n\n"
         "<b>批量导入格式</b>\n"
         "直接发送：\n"
@@ -1158,63 +1317,74 @@ def render_notify_message(
     input_addresses: Optional[List[Tuple[int, str, Optional[str]]]] = None,
 ) -> str:
     """返回中英双语通知消息。"""
-    tx_link = BSCSCAN_TX + tx_hash
-    group_line = f"加入<a href=\"{html.escape(GROUP_LINK)}\">{html.escape(GROUP_NAME)}</a> 获取最新消息"
-
-    token_name_safe = html.escape(token_name) if token_name else None
-    token_addr_safe = html.escape(token_address) if token_address else None
-    start_str = html.escape(_fmt_ts_short(start_ts)) if start_ts else None
-    end_str = html.escape(_fmt_ts_short(end_ts)) if end_ts else None
-    tx_link_safe = html.escape(tx_link)
-
-    # --- 中文 ---
-    if watcher.label:
-        cn_title = f"<b>{html.escape(watcher.label)}  部署新的IDO合约</b>"
-    else:
-        cn_title = "<b>部署新的IDO合约</b>"
-    cn = [cn_title]
-    if token_name_safe:
-        cn.append(f"代币名称：{token_name_safe}")
-    if token_addr_safe:
-        cn.append(f"代币合约：{token_addr_safe}")
-    if start_str:
-        cn.append(f"开始时间：{start_str}")
-    if end_str:
-        cn.append(f"结束时间：{end_str}")
-    if not token_addr_safe and not token_name_safe:
-        cn.append("代币信息：未解析到")
-    cn.append("")
-    cn.append(f"TX：{tx_link_safe}")
-
-    # --- English ---
-    if watcher.label:
-        en_title = f"<b>{html.escape(watcher.label)}  New IDO Contract Deployed</b>"
-    else:
-        en_title = "<b>New IDO Contract Deployed</b>"
-    en = [en_title]
-    if token_name_safe:
-        en.append(f"Token Name: {token_name_safe}")
-    if token_addr_safe:
-        en.append(f"Token Contract: {token_addr_safe}")
-    if start_str:
-        en.append(f"Start Time: {start_str}")
-    if end_str:
-        en.append(f"End Time: {end_str}")
-    if not token_addr_safe and not token_name_safe:
-        en.append("Token Info: Not detected")
-    en.append("")
-    en.append(f"TX: {tx_link_safe}")
-
-    # 合并
-    parts = cn + ["", "———————————", ""] + en
-    parts.append("")
-    parts.append(group_line)
-    return "\n".join(parts)
+    return build_bilingual_ido_message(
+        watcher.label, token_address, token_name, start_ts, end_ts, tx_hash
+    )
 
 
 # =========================
 # 命令处理
 # =========================
+TG_MSG_LIMIT = 4000  # Telegram 单条消息上限约 4096，留余量
+
+
+def _split_for_telegram(text: str, limit: int = TG_MSG_LIMIT) -> List[str]:
+    """按行优先切分长文本，尽量不把一行拆断；单行超长时再硬切。"""
+    if len(text) <= limit:
+        return [text]
+    chunks: List[str] = []
+    buf = ""
+    for line in text.split("\n"):
+        if len(line) > limit:
+            if buf:
+                chunks.append(buf)
+                buf = ""
+            for i in range(0, len(line), limit):
+                chunks.append(line[i:i + limit])
+            continue
+        candidate = line if not buf else buf + "\n" + line
+        if len(candidate) > limit:
+            chunks.append(buf)
+            buf = line
+        else:
+            buf = candidate
+    if buf:
+        chunks.append(buf)
+    return chunks
+
+
+async def reply_chunked(message, text: str, **kwargs) -> None:
+    """分段回复，避免超过 Telegram 消息长度上限导致整条发送失败。"""
+    for chunk in _split_for_telegram(text):
+        await message.reply_text(chunk, **kwargs)
+
+
+async def safe_send_message(bot, chat_id: int, text: str, **kwargs) -> bool:
+    """
+    带限流处理的消息发送：遇到 RetryAfter(429) 等待后重试，
+    网络抖动重试若干次。返回是否最终发送成功。
+    """
+    attempts = 4
+    for attempt in range(attempts):
+        try:
+            await bot.send_message(chat_id=chat_id, text=text, **kwargs)
+            return True
+        except RetryAfter as e:
+            wait = getattr(e, "retry_after", 5) or 5
+            logger.warning("触发 Telegram 限流，%ss 后重试 chat=%s", wait, chat_id)
+            await asyncio.sleep(float(wait) + 0.5)
+        except (TimedOut, NetworkError) as e:
+            backoff = min(2 ** attempt, 8)
+            logger.warning("发送超时/网络错误（第 %d 次），%ss 后重试：%s", attempt + 1, backoff, e)
+            await asyncio.sleep(backoff)
+        except TelegramError as e:
+            # 例如机器人被踢出群、chat 不存在等，重试无意义
+            logger.error("发送失败（不可重试）chat=%s err=%s", chat_id, e)
+            return False
+    logger.error("发送最终失败 chat=%s（已重试 %d 次）", chat_id, attempts)
+    return False
+
+
 async def _check_whitelist(update: Update) -> bool:
     """检查白名单，不在白名单则忽略。返回 True 表示放行。"""
     user = update.effective_user
@@ -1373,7 +1543,10 @@ async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             f"   状态：<b>{status}</b>\n"
             f"   已扫到：<code>{w.last_scanned_block}</code>"
         )
-    await update.message.reply_text("\n\n".join(lines), parse_mode=ParseMode.HTML)
+    await reply_chunked(
+        update.message, "\n\n".join(lines),
+        parse_mode=ParseMode.HTML, disable_web_page_preview=True,
+    )
 
 
 def parse_import_payload(text: str) -> List[Tuple[str, str]]:
@@ -1491,7 +1664,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     count = enabled_count()
     await update.message.reply_text(
         "<b>机器人状态</b>\n"
-        f"RPC：<code>{html.escape(BSC_RPC_URL)}</code>\n"
+        f"RPC：<code>{html.escape(_redact_url(BSC_RPC_URL))}</code>\n"
         f"最新区块：<code>{latest}</code>\n"
         f"启用监控数量：<code>{count}</code>\n"
         f"扫描间隔：<code>{SCAN_INTERVAL}s</code>\n"
@@ -1622,16 +1795,10 @@ async def cmd_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         entry += f"   时间：{html.escape(time_str)} UTC+8"
         lines.append(entry)
 
-    text = "\n\n".join(lines)
-    if len(text) > 4000:
-        for i in range(0, len(text), 4000):
-            await update.message.reply_text(
-                text[i:i + 4000],
-                parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
-            )
-    else:
-        await update.message.reply_text(text, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+    await reply_chunked(
+        update.message, "\n\n".join(lines),
+        parse_mode=ParseMode.HTML, disable_web_page_preview=True,
+    )
 
 
 async def cmd_checktx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1653,13 +1820,12 @@ async def cmd_checktx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         ok, text = await asyncio.to_thread(analyze_tx_match_for_chat, update.effective_chat.id, tx_hash)
     except Exception as e:
         logger.exception("checktx 失败 tx=%s err=%s", tx_hash, e)
-        await update.message.reply_text(f"检查失败：{e}")
+        await update.message.reply_text("⚠️ 检查失败，可能是 RPC 暂时不可用，请稍后重试。")
         return
 
-    await update.message.reply_text(
-        text,
-        parse_mode=ParseMode.HTML,
-        disable_web_page_preview=True,
+    await reply_chunked(
+        update.message, text,
+        parse_mode=ParseMode.HTML, disable_web_page_preview=True,
     )
 
 
@@ -1812,27 +1978,64 @@ async def cmd_debugtx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         text = await asyncio.to_thread(debug_tx_parsing, tx_hash)
     except Exception as e:
         logger.exception("debugtx 失败 tx=%s err=%s", tx_hash, e)
-        await update.message.reply_text(f"调试失败：{e}")
+        await update.message.reply_text("⚠️ 调试失败，详情见服务端日志。")
         return
-    # 分段发送，避免超长
-    if len(text) > 4000:
-        for i in range(0, len(text), 4000):
-            await update.message.reply_text(
-                text[i:i + 4000],
-                parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
-            )
-    else:
-        await update.message.reply_text(
-            text,
-            parse_mode=ParseMode.HTML,
-            disable_web_page_preview=True,
-        )
+    await reply_chunked(
+        update.message, text,
+        parse_mode=ParseMode.HTML, disable_web_page_preview=True,
+    )
 
 
 # =========================
 # 后台扫描任务
 # =========================
+def gather_ido_details(tx_hash: str, ido_address: str) -> dict:
+    """同步收集单个 IDO 的展示信息（在工作线程中调用，合并多次 RPC 解析）。"""
+    token_address = token_name = None
+    start_ts = end_ts = None
+    input_addresses: List[Tuple[int, str, Optional[str]]] = []
+    try:
+        token_address, token_name, start_ts, end_ts, input_addresses = extract_tx_extra_info(tx_hash)
+    except Exception as e:
+        logger.warning("tx input 解析失败 tx=%s err=%s", tx_hash, e)
+    try:
+        from_ido = extract_ido_extra_info(ido_address)
+        token_address, token_name, start_ts, end_ts = merge_extra_info(
+            (token_address, token_name, start_ts, end_ts), from_ido,
+        )
+    except Exception as e:
+        logger.warning("ido getter 解析失败 ido=%s tx=%s err=%s", ido_address, tx_hash, e)
+    return {
+        "token_address": token_address,
+        "token_name": token_name,
+        "start_ts": start_ts,
+        "end_ts": end_ts,
+        "input_addresses": input_addresses,
+    }
+
+
+async def _get_logs_adaptive(addresses: Sequence[str], start_block: int, end_block: int):
+    """
+    自适应分片查询：若 RPC 因区块范围/结果过多报错，则二分缩小范围重试。
+    返回 (logs, actual_end_block)；actual_end_block 表示实际成功扫描到的区块。
+    无法扫描时抛出异常由上层处理。
+    """
+    chunk = end_block - start_block + 1
+    while True:
+        cur_end = min(start_block + chunk - 1, end_block)
+        try:
+            logs = await asyncio.to_thread(get_logs_for_addresses, addresses, start_block, cur_end)
+            return logs, cur_end
+        except Web3RPCError as e:
+            if chunk <= 1:
+                raise
+            chunk = max(1, chunk // 2)
+            logger.warning(
+                "getLogs 区间过大，缩小至 %d 块后重试 blocks=%s-%s err=%s",
+                chunk, start_block, cur_end, str(e)[:120],
+            )
+
+
 async def scan_once(application: Application) -> None:
     watchers = get_enabled_watchers()
     if not watchers:
@@ -1848,109 +2051,112 @@ async def scan_once(application: Application) -> None:
     if safe_latest < 0:
         return
 
-    for watcher in watchers:
-        if watcher.last_scanned_block >= safe_latest:
-            continue
+    # 以内存游标推进，多地址合并查询，发送失败的 watcher 本轮停止推进以便下轮重试
+    watcher_by_addr = {w.address.lower(): w for w in watchers}
+    cursors: dict[int, int] = {w.id: w.last_scanned_block for w in watchers}
+    stalled: set[int] = set()
 
-        start_block = watcher.last_scanned_block + 1
-        while start_block <= safe_latest:
-            end_block = min(start_block + BLOCK_CHUNK - 1, safe_latest)
-            try:
-                logs = await asyncio.to_thread(get_logs_for_address, watcher.address, start_block, end_block)
-            except Web3RPCError as e:
-                logger.error(
-                    "扫描失败 watcher=%s blocks=%s-%s error=%s",
-                    watcher.address,
-                    start_block,
-                    end_block,
-                    e,
-                )
-                # 遇到 RPC 错误先退出本轮，避免错误推进游标
-                break
-            except Exception as e:
-                logger.exception(
-                    "未知错误 watcher=%s blocks=%s-%s error=%s",
-                    watcher.address,
-                    start_block,
-                    end_block,
-                    e,
-                )
-                break
+    pending = [w for w in watchers if cursors[w.id] < safe_latest]
+    if not pending:
+        return
+    start_block = min(cursors[w.id] for w in pending) + 1
 
-            for log in logs:
+    while start_block <= safe_latest:
+        # 本片需要扫描的 watcher：游标落后且未 stalled
+        chunk_end = min(start_block + BLOCK_CHUNK - 1, safe_latest)
+        active = [w for w in watchers if w.id not in stalled and cursors[w.id] < chunk_end]
+        if not active:
+            break
+        addresses = [w.address for w in active]
+
+        try:
+            logs, actual_end = await _get_logs_adaptive(addresses, start_block, chunk_end)
+        except Web3RPCError as e:
+            logger.error("扫描失败 blocks=%s-%s error=%s", start_block, chunk_end, e)
+            break
+        except Exception as e:
+            logger.exception("未知错误 blocks=%s-%s error=%s", start_block, chunk_end, e)
+            break
+
+        # 按 watcher 分组日志，并按区块/索引排序保证顺序
+        logs_by_watcher: dict[int, list] = {w.id: [] for w in active}
+        for log in logs:
+            emitter = str(log["address"]).lower()
+            w = watcher_by_addr.get(emitter)
+            if w and w.id in logs_by_watcher:
+                logs_by_watcher[w.id].append(log)
+
+        for w in active:
+            w_logs = sorted(
+                logs_by_watcher[w.id],
+                key=lambda lg: (int(lg["blockNumber"]), int(lg["logIndex"])),
+            )
+            send_failed_at: Optional[int] = None
+            for log in w_logs:
                 try:
                     ido_address, tx_hash, block_number, log_index = parse_new_ido_log(log)
-                    if is_processed(watcher.id, tx_hash, log_index):
-                        continue
-
-                    ownership_changes: List[Tuple[str, str]] = []
-                    token_address: Optional[str] = None
-                    token_name: Optional[str] = None
-                    start_ts: Optional[int] = None
-                    end_ts: Optional[int] = None
-                    input_addresses: List[Tuple[int, str, Optional[str]]] = []
-                    try:
-                        receipt = await asyncio.to_thread(get_receipt, tx_hash)
-                        ownership_changes = parse_ownership_transfers_from_receipt(receipt, ido_address)
-                    except Exception as e:
-                        logger.warning("receipt 解析失败 tx=%s err=%s", tx_hash, e)
-                    try:
-                        token_address, token_name, start_ts, end_ts, input_addresses = await asyncio.to_thread(
-                            extract_tx_extra_info, tx_hash
-                        )
-                    except Exception as e:
-                        logger.warning("tx input 解析失败 tx=%s err=%s", tx_hash, e)
-                    try:
-                        from_ido = await asyncio.to_thread(extract_ido_extra_info, ido_address)
-                        token_address, token_name, start_ts, end_ts = merge_extra_info(
-                            (token_address, token_name, start_ts, end_ts),
-                            from_ido,
-                        )
-                    except Exception as e:
-                        logger.warning("ido getter 解析失败 ido=%s tx=%s err=%s", ido_address, tx_hash, e)
-
-                    text = render_notify_message(
-                        watcher=watcher,
-                        ido_address=ido_address,
-                        tx_hash=tx_hash,
-                        block_number=block_number,
-                        ownership_changes=ownership_changes,
-                        token_address=token_address,
-                        token_name=token_name,
-                        start_ts=start_ts,
-                        end_ts=end_ts,
-                        input_addresses=input_addresses,
-                    )
-                    await application.bot.send_message(
-                        chat_id=watcher.chat_id,
-                        text=text,
-                        parse_mode=ParseMode.HTML,
-                        disable_web_page_preview=True,
-                    )
-                    mark_processed(watcher.id, tx_hash, log_index)
-                    save_ido_history(
-                        watcher_id=watcher.id,
-                        chat_id=watcher.chat_id,
-                        factory_address=watcher.address,
-                        ido_address=ido_address,
-                        tx_hash=tx_hash,
-                        block_number=block_number,
-                        log_index=log_index,
-                        token_address=token_address,
-                        token_name=token_name,
-                        start_ts=start_ts,
-                        end_ts=end_ts,
-                    )
-                    logger.info("发现新 IDO: factory=%s ido=%s tx=%s", watcher.address, ido_address, tx_hash)
                 except Exception as e:
-                    logger.exception("处理日志失败 watcher=%s err=%s", watcher.address, e)
+                    logger.exception("解析日志失败 watcher=%s err=%s", w.address, e)
+                    continue
+                # 仅处理游标之后的日志（合并查询可能覆盖到其它 watcher 已扫过的区块）
+                if block_number <= cursors[w.id]:
+                    continue
+                if is_processed(w.id, tx_hash, log_index):
+                    continue
 
-            update_last_scanned_block(watcher.id, end_block)
-            start_block = end_block + 1
+                details = await asyncio.to_thread(gather_ido_details, tx_hash, ido_address)
+                text = render_notify_message(
+                    watcher=w,
+                    ido_address=ido_address,
+                    tx_hash=tx_hash,
+                    block_number=block_number,
+                    ownership_changes=[],
+                    token_address=details["token_address"],
+                    token_name=details["token_name"],
+                    start_ts=details["start_ts"],
+                    end_ts=details["end_ts"],
+                    input_addresses=details["input_addresses"],
+                )
+                sent = await safe_send_message(
+                    application.bot, w.chat_id, text,
+                    parse_mode=ParseMode.HTML, disable_web_page_preview=True,
+                )
+                if not sent:
+                    # 发送失败：不丢通知，把游标停在该日志之前，下轮重试
+                    send_failed_at = block_number
+                    break
+                mark_processed(w.id, tx_hash, log_index)
+                save_ido_history(
+                    watcher_id=w.id, chat_id=w.chat_id, factory_address=w.address,
+                    ido_address=ido_address, tx_hash=tx_hash, block_number=block_number,
+                    log_index=log_index, token_address=details["token_address"],
+                    token_name=details["token_name"], start_ts=details["start_ts"],
+                    end_ts=details["end_ts"],
+                )
+                logger.info("发现新 IDO: factory=%s ido=%s tx=%s", w.address, ido_address, tx_hash)
+
+            if send_failed_at is not None:
+                new_cursor = max(cursors[w.id], send_failed_at - 1)
+                stalled.add(w.id)
+            else:
+                new_cursor = max(cursors[w.id], actual_end)
+            if new_cursor != cursors[w.id]:
+                cursors[w.id] = new_cursor
+                update_last_scanned_block(w.id, new_cursor)
+
+        start_block = actual_end + 1
+
+
+_scan_lock = asyncio.Lock()
 
 
 async def scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    await scan_once(context.application)
+    # 防止上一轮扫描尚未结束时与新一轮重叠
+    if _scan_lock.locked():
+        logger.debug("上一轮扫描仍在进行，跳过本次触发")
+        return
+    async with _scan_lock:
+        await scan_once(context.application)
 
 
 # =========================
@@ -1990,7 +2196,8 @@ def build_app() -> Application:
     app.add_handler(CommandHandler("resume", cmd_resume))
     app.add_handler(CommandHandler("checktx", cmd_checktx))
     app.add_handler(CommandHandler("history", cmd_history))
-    app.add_handler(CommandHandler("debugtx", cmd_debugtx))
+    if ENABLE_DEBUG_CMD:
+        app.add_handler(CommandHandler("debugtx", cmd_debugtx))
     app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CommandHandler("admin", cmd_admin))
     app.add_handler(CommandHandler("cleanup", cmd_cleanup))
@@ -2007,7 +2214,10 @@ def main() -> None:
     cleaned = cleanup_old_events()
     if cleaned:
         logger.info("启动清理：删除 %d 条孤儿记录", cleaned)
-    logger.info("机器人启动中... RPC=%s", BSC_RPC_URL)
+    logger.info(
+        "机器人启动中... RPC=%s（共 %d 个节点）",
+        _redact_url(BSC_RPC_URL), len(BSC_RPC_URLS),
+    )
     app = build_app()
     app.run_polling(drop_pending_updates=True)
 
