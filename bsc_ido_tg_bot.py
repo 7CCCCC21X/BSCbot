@@ -30,6 +30,7 @@ from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 from telegram import BotCommand, Update
@@ -469,6 +470,19 @@ async def check_admin(update: Update) -> bool:
 # =========================
 # 链上逻辑
 # =========================
+def mask_rpc_url(url: str) -> str:
+    """隐藏 RPC 地址中的 API key，只保留协议和域名，避免密钥泄露。"""
+    if not url:
+        return url
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme and parsed.netloc:
+            return f"{parsed.scheme}://{parsed.netloc}/****"
+    except Exception:
+        pass
+    return "****"
+
+
 def get_latest_block() -> int:
     return int(w3.eth.block_number)
 
@@ -1491,7 +1505,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     count = enabled_count()
     await update.message.reply_text(
         "<b>机器人状态</b>\n"
-        f"RPC：<code>{html.escape(BSC_RPC_URL)}</code>\n"
+        f"RPC：<code>{html.escape(mask_rpc_url(BSC_RPC_URL))}</code>\n"
         f"最新区块：<code>{latest}</code>\n"
         f"启用监控数量：<code>{count}</code>\n"
         f"扫描间隔：<code>{SCAN_INTERVAL}s</code>\n"
