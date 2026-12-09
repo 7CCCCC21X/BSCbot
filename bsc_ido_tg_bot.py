@@ -7,8 +7,9 @@ BSC IDO 监控 Telegram 机器人
 功能：
 1. 监控多个工厂/部署器合约地址发出的 NewIDOContract(address idoAddress) 事件
 2. 抓到新 IDO 合约后，推送到 Telegram
-3. 支持中文命令：/add /import /list /del /pause /resume /status /chatid /help
-4. 可选：从同一笔交易的 receipt 中解析新合约上的 OwnershipTransferred 事件
+3. 支持中文命令：/add /import /list /del /pause /resume /upcoming /remind /history /status /chatid /help
+4. IDO 开始前 / 开始时提醒；推送发不出去（Telegram 限流、群升级成超级群等）会排队补发，不会丢
+5. 可选：从同一笔交易的 receipt 中解析新合约上的 OwnershipTransferred 事件
 
 说明：
 - 这个脚本默认假设“被监控地址”会发出如下事件：
@@ -24,11 +25,13 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 import logging
 import os
 import re
 import sqlite3
 import time
+import warnings
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,11 +39,20 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from urllib.parse import parse_qsl, urlsplit
 
 from dotenv import load_dotenv
-from telegram import BotCommand, Update
-from telegram.constants import ParseMode
-from telegram.ext import Application, ApplicationBuilder, CommandHandler, ContextTypes
+from telegram import (
+    BotCommand,
+    CopyTextButton,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    ReplyParameters,
+    Update,
+)
+from telegram.constants import ChatAction, ParseMode
+from telegram.error import BadRequest, ChatMigrated, Forbidden, NetworkError, RetryAfter
+from telegram.ext import Application, ApplicationBuilder, CommandHandler, ContextTypes, MessageHandler, filters
 import requests
 from web3 import Web3
+from web3.exceptions import TransactionNotFound
 from web3.providers.rpc.utils import ExceptionRetryConfiguration
 
 # 允许本地通过 .env 启动；Railway 会直接注入环境变量
@@ -54,7 +66,8 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 # BSC RPC：可不填（默认用 PUBLIC_BSC_RPC）；也可逗号分隔多个、按顺序用，末尾总会自动加 PUBLIC_BSC_RPC 兜底
 BSC_RPC_URL = os.getenv("BSC_RPC_URL", "")
 DB_PATH = os.getenv("DB_PATH", "watchers.db")
-SCAN_INTERVAL = int(os.getenv("SCAN_INTERVAL", "180"))
+# 扫描间隔（秒）。BSC 0.45 秒一块，间隔越短推送越及时；默认的免费 RPC 每轮只要 2 个请求，5 秒一轮没问题
+SCAN_INTERVAL = max(int(os.getenv("SCAN_INTERVAL", "5")), 1)
 CONFIRMATIONS = int(os.getenv("CONFIRMATIONS", "2"))
 BLOCK_CHUNK = max(int(os.getenv("BLOCK_CHUNK", "200")), 1)
 DEFAULT_LOOKBACK = int(os.getenv("DEFAULT_LOOKBACK", "0"))
@@ -80,8 +93,21 @@ RPC_FAIL_SWITCH = 3
 
 BSCSCAN_TX = os.getenv("BSCSCAN_TX", "https://bscscan.com/tx/")
 BSCSCAN_ADDRESS = os.getenv("BSCSCAN_ADDRESS", "https://bscscan.com/address/")
+BSCSCAN_TOKEN = os.getenv("BSCSCAN_TOKEN", "https://bscscan.com/token/")
 GROUP_LINK = os.getenv("GROUP_LINK", "https://t.me/xiaoc236")
 GROUP_NAME = os.getenv("GROUP_NAME", "小C聊天群")
+# IDO 开始前多少分钟提醒（开始时还会再提醒一次）。每个聊天可以用 /remind 单独改；0 = 默认不提醒
+REMIND_BEFORE_MINUTES = max(int(os.getenv("REMIND_BEFORE_MINUTES", "10")), 0)
+# 开始时的提醒：开始后这么久（秒）还没发出去就不发了（比如机器人刚好停机）
+REMIND_START_GRACE = 600
+# 多久检查一次要不要发提醒（秒）
+REMIND_CHECK_SECONDS = 10
+# 待发送队列：多久检查一次有没有该重发的（秒）；推送发不出去时最多排队多久（秒），过期就不发了
+OUTBOX_INTERVAL = 2
+ALERT_MAX_AGE = 24 * 3600
+# 网络错误重发的间隔：5 秒、10 秒、20 秒……最长 5 分钟
+OUTBOX_RETRY_BASE = 5
+OUTBOX_RETRY_MAX = 300
 
 # 白名单用户 ID（逗号分隔），为空则不限制
 _raw_whitelist = os.getenv("ALLOWED_USERS", "")
@@ -531,7 +557,8 @@ def init_db() -> None:
             """
             CREATE TABLE IF NOT EXISTS chat_config (
                 chat_id INTEGER PRIMARY KEY,
-                admin_only INTEGER NOT NULL DEFAULT 0
+                admin_only INTEGER NOT NULL DEFAULT 0,
+                remind INTEGER
             )
             """
         )
@@ -552,6 +579,8 @@ def init_db() -> None:
                 start_ts INTEGER,
                 end_ts INTEGER,
                 detected_at INTEGER NOT NULL,
+                message_id INTEGER,
+                remind_stage INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(watcher_id, tx_hash, log_index)
             )
             """
@@ -559,10 +588,37 @@ def init_db() -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_ido_history_chat ON ido_history(chat_id, detected_at DESC)"
         )
+        # 待发送的消息（推送 / 提醒）：先存库再发。Telegram 限流、群升级成超级群、网络抖动时排队补发，
+        # 不会因为一次发送失败就丢掉；机器人重启后也会接着发
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS outbox (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                text TEXT NOT NULL,
+                buttons TEXT,
+                history_id INTEGER,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_try_at REAL NOT NULL DEFAULT 0,
+                last_error TEXT
+            )
+            """
+        )
         # —— 升级旧数据库 ——
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(watchers)")}
         if "scan_floor" not in columns:
             conn.execute("ALTER TABLE watchers ADD COLUMN scan_floor INTEGER NOT NULL DEFAULT 0")
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(ido_history)")}
+        if "message_id" not in columns:
+            conn.execute("ALTER TABLE ido_history ADD COLUMN message_id INTEGER")
+        if "remind_stage" not in columns:
+            conn.execute("ALTER TABLE ido_history ADD COLUMN remind_stage INTEGER NOT NULL DEFAULT 0")
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(chat_config)")}
+        if "remind" not in columns:
+            conn.execute("ALTER TABLE chat_config ADD COLUMN remind INTEGER")
         # 旧版本存的 tx_hash 没有 0x 前缀（hexbytes>=1.0 的 .hex() 不带 0x），统一改成 0x 开头的小写；
         # 否则升级后第一轮回扫认不出已推送过的事件，会再推一遍。两种写法都有的（重复）删掉不带 0x 的那条
         for table in ("processed_events", "ido_history"):
@@ -708,15 +764,6 @@ def is_processed(watcher_id: int, tx_hash: str, log_index: int) -> bool:
     return row is not None
 
 
-def mark_processed(watcher_id: int, tx_hash: str, log_index: int) -> None:
-    with db_conn() as conn:
-        conn.execute(
-            "INSERT OR IGNORE INTO processed_events(watcher_id, tx_hash, log_index) VALUES (?, ?, ?)",
-            (watcher_id, tx_hash, log_index),
-        )
-        conn.commit()
-
-
 def enabled_count() -> int:
     with db_conn() as conn:
         row = conn.execute("SELECT COUNT(*) AS c FROM watchers WHERE enabled = 1").fetchone()
@@ -772,32 +819,239 @@ def cleanup_old_events(days: int = 30) -> int:
     return orphan
 
 
-def save_ido_history(
-    watcher_id: int,
-    chat_id: int,
-    factory_address: str,
+def initial_remind_stage(start_ts: Optional[int], now: int, lead_seconds: int) -> int:
+    """
+    刚发现的 IDO 还要提醒几次（存进 ido_history.remind_stage：0 = 开始前 + 开始时都提醒，1 = 只提醒开始，2 = 不提醒）：
+    发现时已经开始的不提醒；离开始已经不到提前量的，推送本身就是提醒，只在开始时再提醒一次。
+    """
+    if not start_ts:
+        return 0
+    if start_ts <= now:
+        return 2
+    if lead_seconds and start_ts - now <= lead_seconds:
+        return 1
+    return 0
+
+
+def record_alert(
+    watcher: Watcher,
     ido_address: str,
     tx_hash: str,
     block_number: int,
     log_index: int,
-    token_address: Optional[str] = None,
-    token_name: Optional[str] = None,
-    start_ts: Optional[int] = None,
-    end_ts: Optional[int] = None,
-) -> None:
-    """持久化一条 IDO 检测记录。"""
+    details: dict,
+    text: str,
+    buttons: Optional[list],
+) -> bool:
+    """
+    记下一个新 IDO：标记已处理、存进历史、放进待发送队列，在同一个事务里（要么都成功要么都不做）。
+    之后由 drain_outbox() 发出去，发不出去会排队重试，不会丢。已经处理过的返回 False。
+    """
+    now = current_unix()
+    stage = initial_remind_stage(details.get("start_ts"), now, chat_remind_minutes(watcher.chat_id) * 60)
     with db_conn() as conn:
-        conn.execute(
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO processed_events(watcher_id, tx_hash, log_index) VALUES (?, ?, ?)",
+            (watcher.id, tx_hash, log_index),
+        )
+        if cur.rowcount == 0:
+            return False
+        cur = conn.execute(
             """
             INSERT OR IGNORE INTO ido_history
-                (watcher_id, chat_id, factory_address, ido_address, tx_hash,
-                 block_number, log_index, token_address, token_name, start_ts, end_ts, detected_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (watcher_id, chat_id, factory_address, ido_address, tx_hash, block_number, log_index,
+                 token_address, token_name, start_ts, end_ts, detected_at, remind_stage)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                watcher_id, chat_id, factory_address, ido_address, tx_hash,
-                block_number, log_index, token_address, token_name, start_ts, end_ts, current_unix(),
+                watcher.id, watcher.chat_id, watcher.address, ido_address, tx_hash, block_number, log_index,
+                details.get("token_address"), details.get("token_name"), details.get("start_ts"),
+                details.get("end_ts"), now, stage,
             ),
+        )
+        if cur.rowcount:
+            history_id = cur.lastrowid
+        else:
+            history_id = conn.execute(
+                "SELECT id FROM ido_history WHERE watcher_id = ? AND tx_hash = ? AND log_index = ?",
+                (watcher.id, tx_hash, log_index),
+            ).fetchone()["id"]
+        outbox_add(conn, watcher.chat_id, "alert", text, buttons, history_id, now + ALERT_MAX_AGE)
+        conn.commit()
+    return True
+
+
+def outbox_add(
+    conn: sqlite3.Connection,
+    chat_id: int,
+    kind: str,
+    text: str,
+    buttons: Optional[list],
+    history_id: Optional[int],
+    expires_at: Optional[int],
+) -> None:
+    """放进待发送队列（调用方负责 commit，好和别的写入放在同一个事务里）。"""
+    conn.execute(
+        """
+        INSERT INTO outbox(chat_id, kind, text, buttons, history_id, created_at, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (chat_id, kind, text, json.dumps(buttons, ensure_ascii=False) if buttons else None, history_id,
+         current_unix(), expires_at),
+    )
+
+
+def outbox_heads() -> List[sqlite3.Row]:
+    """每个聊天排在最前面的一条待发消息（同一个聊天按入队顺序发，不同聊天互不耽误）。"""
+    with db_conn() as conn:
+        return conn.execute(
+            """
+            SELECT o.* FROM outbox o
+            JOIN (SELECT MIN(id) AS id FROM outbox GROUP BY chat_id) h ON o.id = h.id
+            ORDER BY o.id
+            """
+        ).fetchall()
+
+
+def outbox_count() -> int:
+    with db_conn() as conn:
+        return int(conn.execute("SELECT COUNT(*) AS c FROM outbox").fetchone()["c"])
+
+
+def outbox_delete(row_id: int) -> None:
+    with db_conn() as conn:
+        conn.execute("DELETE FROM outbox WHERE id = ?", (row_id,))
+        conn.commit()
+
+
+def outbox_drop_chat(chat_id: int) -> int:
+    with db_conn() as conn:
+        cur = conn.execute("DELETE FROM outbox WHERE chat_id = ?", (chat_id,))
+        conn.commit()
+        return cur.rowcount
+
+
+def outbox_strip_buttons(row_id: int) -> None:
+    with db_conn() as conn:
+        conn.execute("UPDATE outbox SET buttons = NULL WHERE id = ?", (row_id,))
+        conn.commit()
+
+
+def outbox_retry_later(row_id: int, attempts: int, next_try_at: float, error: str) -> None:
+    with db_conn() as conn:
+        conn.execute(
+            "UPDATE outbox SET attempts = ?, next_try_at = ?, last_error = ? WHERE id = ?",
+            (attempts, next_try_at, error, row_id),
+        )
+        conn.commit()
+
+
+def set_history_message_id(history_id: int, message_id: int) -> None:
+    with db_conn() as conn:
+        conn.execute("UPDATE ido_history SET message_id = ? WHERE id = ?", (message_id, history_id))
+        conn.commit()
+
+
+def history_message_id(history_id: int) -> Optional[int]:
+    with db_conn() as conn:
+        row = conn.execute("SELECT message_id FROM ido_history WHERE id = ?", (history_id,)).fetchone()
+    return row["message_id"] if row else None
+
+
+def migrate_chat(old_chat_id: int, new_chat_id: int) -> int:
+    """
+    普通群升级成超级群后 chat_id 会变：把监控地址、群设置、IDO 历史、待发消息都转到新 ID（可重复调用）。
+    新群里已经有同一个地址的（升级后有人重新 /add 过），保留新群的那个。返回转过去的监控地址数。
+    """
+    if not old_chat_id or not new_chat_id or old_chat_id == new_chat_id:
+        return 0
+    with db_conn() as conn:
+        moved = conn.execute(
+            "UPDATE OR IGNORE watchers SET chat_id = ? WHERE chat_id = ?", (new_chat_id, old_chat_id)
+        ).rowcount
+        conn.execute("DELETE FROM watchers WHERE chat_id = ?", (old_chat_id,))
+        conn.execute(
+            "UPDATE OR IGNORE chat_config SET chat_id = ? WHERE chat_id = ?", (new_chat_id, old_chat_id)
+        )
+        conn.execute("DELETE FROM chat_config WHERE chat_id = ?", (old_chat_id,))
+        # 旧群里的消息 ID 在新群里不算数：清掉，免得提醒回复到新群里一条不相干的消息
+        conn.execute(
+            "UPDATE ido_history SET chat_id = ?, message_id = NULL WHERE chat_id = ?", (new_chat_id, old_chat_id)
+        )
+        conn.execute("UPDATE outbox SET chat_id = ? WHERE chat_id = ?", (new_chat_id, old_chat_id))
+        conn.commit()
+    _chat_hold.pop(old_chat_id, None)
+    return moved
+
+
+def due_reminders(now: int) -> List[sqlite3.Row]:
+    """还没提醒完、开始时间没过太久的 IDO（监控地址被删除 / 暂停的不提醒）。"""
+    with db_conn() as conn:
+        return conn.execute(
+            """
+            SELECT h.*, w.label AS watcher_label, c.remind AS chat_remind
+            FROM ido_history h
+            JOIN watchers w ON w.id = h.watcher_id AND w.enabled = 1
+            LEFT JOIN chat_config c ON c.chat_id = h.chat_id
+            WHERE h.start_ts IS NOT NULL AND h.remind_stage < 2 AND h.start_ts > ?
+            ORDER BY h.start_ts, h.id
+            """,
+            (now - REMIND_START_GRACE,),
+        ).fetchall()
+
+
+def finish_reminders_before(now: int) -> None:
+    """开始时间已经过了太久还没提醒的（比如机器人停机错过了），不再提醒。"""
+    with db_conn() as conn:
+        conn.execute(
+            "UPDATE ido_history SET remind_stage = 2 WHERE remind_stage < 2 AND start_ts IS NOT NULL AND start_ts <= ?",
+            (now - REMIND_START_GRACE,),
+        )
+        conn.commit()
+
+
+def queue_reminder(row: sqlite3.Row, stage: int, text: str, buttons: Optional[list], expires_at: int) -> None:
+    """提醒放进待发送队列，同时记下提醒到哪一步了（同一个事务）。"""
+    with db_conn() as conn:
+        outbox_add(conn, row["chat_id"], "remind", text, buttons, row["id"], expires_at)
+        conn.execute("UPDATE ido_history SET remind_stage = ? WHERE id = ?", (stage, row["id"]))
+        conn.commit()
+
+
+def get_upcoming_idos(chat_id: int, now: int) -> List[dict]:
+    """这个聊天还没开始 / 正在进行的 IDO（结束时间不知道的，开始后 24 小时内都算进行中；监控地址已删除的不算）。"""
+    with db_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT h.*, w.label AS watcher_label
+            FROM ido_history h
+            JOIN watchers w ON h.watcher_id = w.id
+            WHERE h.chat_id = ? AND h.start_ts IS NOT NULL
+              AND (h.start_ts > ?
+                   OR (h.end_ts IS NOT NULL AND h.end_ts > ?)
+                   OR (h.end_ts IS NULL AND h.start_ts > ?))
+            ORDER BY h.start_ts, h.id
+            """,
+            (chat_id, now, now, now - 86400),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def chat_remind_minutes(chat_id: int) -> int:
+    """这个聊天 IDO 开始前几分钟提醒（0 = 不提醒）；没用 /remind 单独设置过就用 REMIND_BEFORE_MINUTES。"""
+    with db_conn() as conn:
+        row = conn.execute("SELECT remind FROM chat_config WHERE chat_id = ?", (chat_id,)).fetchone()
+    if row is None or row["remind"] is None:
+        return REMIND_BEFORE_MINUTES
+    return max(int(row["remind"]), 0)
+
+
+def set_chat_remind(chat_id: int, minutes: Optional[int]) -> None:
+    """minutes：0 = 不提醒，None = 用默认的 REMIND_BEFORE_MINUTES。"""
+    with db_conn() as conn:
+        conn.execute(
+            "INSERT INTO chat_config(chat_id, remind) VALUES (?, ?) ON CONFLICT(chat_id) DO UPDATE SET remind = ?",
+            (chat_id, minutes, minutes),
         )
         conn.commit()
 
@@ -811,7 +1065,7 @@ def get_ido_history(chat_id: int, limit: int = 20) -> List[dict]:
             FROM ido_history h
             LEFT JOIN watchers w ON h.watcher_id = w.id
             WHERE h.chat_id = ?
-            ORDER BY h.detected_at DESC
+            ORDER BY h.detected_at DESC, h.id DESC
             LIMIT ?
             """,
             (chat_id, limit),
@@ -1355,7 +1609,7 @@ def render_tx_extra_lines(
         return ["", "未解析到代币/时间字段（可能该合约未暴露标准 getter）。"]
     lines = [""]
     if token_name:
-        lines.append(f"代币名字：{html.escape(token_name)}")
+        lines.append(f"代币名字：{html.escape(short(token_name))}")
     if token_address:
         addr_link = BSCSCAN_ADDRESS + token_address
         lines.append(f"代币合约：<a href=\"{html.escape(addr_link)}\">{html.escape(token_address)}</a>")
@@ -1371,16 +1625,17 @@ def render_tx_extra_lines(
         for idx, addr, name in input_addresses:
             addr_link = BSCSCAN_ADDRESS + addr
             if name:
-                lines.append(f"#{idx}: <a href=\"{html.escape(addr_link)}\">{html.escape(addr)}</a> — {html.escape(name)}")
+                lines.append(f"#{idx}: <a href=\"{html.escape(addr_link)}\">{html.escape(addr)}</a> — {html.escape(short(name))}")
             else:
                 lines.append(f"#{idx}: <a href=\"{html.escape(addr_link)}\">{html.escape(addr)}</a>")
     return lines
 
 
-def analyze_tx_match_for_chat(chat_id: int, tx_hash: str) -> Tuple[bool, str]:
+def analyze_tx_match_for_chat(chat_id: int, tx_hash: str) -> Tuple[bool, str, Optional[list]]:
+    """返回：是否命中、回复内容（HTML）、命中时推送下面的按钮。"""
     watchers = get_watchers_by_chat(chat_id)
     if not watchers:
-        return False, "当前聊天还没有添加任何监控地址，请先 /add 或 /import。"
+        return False, "当前聊天还没有添加任何监控地址，请先 /add 或 /import。", None
 
     watcher_map = {w.address.lower(): w for w in watchers}
     receipt = get_receipt(tx_hash)
@@ -1429,10 +1684,10 @@ def analyze_tx_match_for_chat(chat_id: int, tx_hash: str) -> Tuple[bool, str]:
             emitter = str(lg["address"]).lower()
             w = watcher_map.get(emitter)
             if w and w.label:
-                first_watcher_label = w.label
+                first_watcher_label = short(w.label)
                 break
 
-        token_name_safe = html.escape(token_name) if token_name else None
+        token_name_safe = html.escape(short(token_name)) if token_name else None
         token_addr_safe = html.escape(token_address) if token_address else None
         start_str = html.escape(_fmt_ts_short(start_ts)) if start_ts else None
         end_str = html.escape(_fmt_ts_short(end_ts)) if end_ts else None
@@ -1479,7 +1734,7 @@ def analyze_tx_match_for_chat(chat_id: int, tx_hash: str) -> Tuple[bool, str]:
         parts = cn + ["", "———————————", ""] + en
         parts.append("")
         parts.append(group_line)
-        return True, "\n".join(parts)
+        return True, "\n".join(parts), alert_buttons(tx_hash, token_address)
 
     watcher_addr_list = "\n".join(
         f"- <code>{html.escape(w.address)}</code>（{'启用' if w.enabled else '暂停'}）" for w in watchers[:20]
@@ -1502,6 +1757,7 @@ def analyze_tx_match_for_chat(chat_id: int, tx_hash: str) -> Tuple[bool, str]:
                     group_line,
                 ]
             ),
+            None,
         )
 
     extra_lines = render_tx_extra_lines(token_address, token_name, start_ts, end_ts, input_addresses=input_addresses)
@@ -1520,12 +1776,180 @@ def analyze_tx_match_for_chat(chat_id: int, tx_hash: str) -> Tuple[bool, str]:
                 group_line,
             ]
         ),
+        None,
     )
 
 
 # =========================
 # TG 输出
 # =========================
+TG_MESSAGE_LIMIT = 3800  # Telegram 单条消息最多 4096 字，留点余量
+LABEL_MAX = 64  # 备注 / 代币名最多显示多少字（代币名来自合约，长度不可控）
+
+
+def short(text: Optional[str], limit: int = LABEL_MAX) -> str:
+    text = (text or "").strip()
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _fit_block(block: str, limit: int) -> str:
+    """单独一段就超长（几乎不会发生）：去掉格式、截成纯文本，保证还是合法的 HTML。"""
+    if len(block) <= limit:
+        return block
+    plain = html.unescape(re.sub(r"<[^>]+>", "", block))
+    cut = limit
+    while cut > 1 and len(html.escape(plain[:cut])) + 1 > limit:
+        cut = cut * 3 // 4
+    return html.escape(plain[:cut]) + "…"
+
+
+def pack_blocks(blocks: Sequence[str], sep: str = "\n\n", limit: int = TG_MESSAGE_LIMIT) -> List[str]:
+    """
+    把若干段（每段自身的 HTML 标签都是完整的）拼成几条不超过 limit 字的消息：只在段与段之间分开。
+    按字数硬切会切断 <a href=...> 这类标签，Telegram 会整条拒收（以前 /history 条数一多就没回复）。
+    """
+    messages: List[str] = []
+    current = ""
+    for block in blocks:
+        block = _fit_block(block, limit)
+        if current and len(current) + len(sep) + len(block) > limit:
+            messages.append(current)
+            current = block
+        else:
+            current = current + sep + block if current else block
+    if current:
+        messages.append(current)
+    return messages
+
+
+async def reply_blocks(message, blocks: Sequence[str], sep: str = "\n\n") -> None:
+    for text in pack_blocks(blocks, sep):
+        await message.reply_text(text, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+
+
+def _fmt_ts_compact(ts: int) -> str:
+    """列表里用的短格式：MM-DD HH:MM（UTC+8）"""
+    return f"{datetime.fromtimestamp(ts, tz=timezone(timedelta(hours=8))):%m-%d %H:%M}"
+
+
+def fmt_duration(seconds: float, en: bool = False) -> str:
+    """多久之后 / 还剩多久：按分钟向上取整；1 小时以上显示小时 + 分钟，1 天以上显示天 + 小时。"""
+    minutes = max(int(-(-seconds // 60)), 0)
+    if minutes < 60:
+        if minutes < 1:
+            return "<1 min" if en else "不到 1 分钟"
+        return f"{minutes} min" if en else f"{minutes} 分钟"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 24:
+        if en:
+            return f"{hours} h {minutes} min" if minutes else f"{hours} h"
+        return f"{hours} 小时 {minutes} 分" if minutes else f"{hours} 小时"
+    days, hours = divmod(hours, 24)
+    if en:
+        return f"{days} d {hours} h" if hours else f"{days} d"
+    return f"{days} 天 {hours} 小时" if hours else f"{days} 天"
+
+
+def alert_buttons(tx_hash: str, token_address: Optional[str]) -> list:
+    """
+    推送 / 提醒下面的按钮：一键复制代币合约、在 BscScan 看交易 / 代币。
+    存进待发送队列时是 JSON（[[{text, url | copy}]]），发送时由 buttons_markup() 转成 Telegram 按钮。
+    """
+    rows = []
+    if token_address:
+        rows.append([{"text": "📋 复制代币合约 Copy CA", "copy": token_address}])
+    row = [{"text": "🔍 交易 TX", "url": BSCSCAN_TX + tx_hash}]
+    if token_address:
+        row.append({"text": "🪙 代币 Token", "url": BSCSCAN_TOKEN + token_address})
+    rows.append(row)
+    return rows
+
+
+def buttons_markup(buttons: object) -> Optional[InlineKeyboardMarkup]:
+    if not buttons:
+        return None
+    if isinstance(buttons, str):
+        buttons = json.loads(buttons)
+    keyboard = [
+        [
+            InlineKeyboardButton(b["text"], copy_text=CopyTextButton(b["copy"]))
+            if "copy" in b
+            else InlineKeyboardButton(b["text"], url=b["url"])
+            for b in row
+        ]
+        for row in buttons
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+
+def render_reminder(row: sqlite3.Row, started: bool, now: int) -> str:
+    """开始前 / 开始时的提醒（中英双语，回复在原推送下面）。"""
+    label = html.escape(short(row["watcher_label"])) + "  " if row["watcher_label"] else ""
+    token_name = html.escape(short(row["token_name"])) if row["token_name"] else None
+    token_addr = html.escape(row["token_address"]) if row["token_address"] else None
+    start_ts, end_ts = row["start_ts"], row["end_ts"]
+    if started:
+        cn = [f"🚀 <b>{label}IDO 已开始</b>"]
+        en = [f"🚀 <b>{label}IDO is live</b>"]
+    else:
+        cn = [f"⏰ <b>{label}IDO 还有 {fmt_duration(start_ts - now)}开始</b>"]
+        en = [f"⏰ <b>{label}IDO starts in {fmt_duration(start_ts - now, en=True)}</b>"]
+    if token_name:
+        cn.append(f"代币名称：{token_name}")
+        en.append(f"Token Name: {token_name}")
+    if token_addr:
+        cn.append(f"代币合约：<code>{token_addr}</code>")
+        en.append(f"Token Contract: <code>{token_addr}</code>")
+    if not token_name and not token_addr:
+        cn.append("代币信息：未解析到")
+        en.append("Token Info: Not detected")
+    if started:
+        if end_ts and end_ts > now:
+            cn.append(f"结束时间：{html.escape(_fmt_ts_short(end_ts))}（还剩 {fmt_duration(end_ts - now)}）")
+            en.append(f"End Time: {html.escape(_fmt_ts_short(end_ts))} ({fmt_duration(end_ts - now, en=True)} left)")
+    else:
+        cn.append(f"开始时间：{html.escape(_fmt_ts_short(start_ts))}")
+        en.append(f"Start Time: {html.escape(_fmt_ts_short(start_ts))}")
+    return "\n".join(cn + ["", "———————————", ""] + en)
+
+
+def render_upcoming(records: List[dict], now: int) -> List[str]:
+    """/upcoming：进行中的按结束时间、未开始的按开始时间排，每个一段。"""
+    live = sorted(
+        (r for r in records if r["start_ts"] <= now),
+        key=lambda r: (r["end_ts"] or r["start_ts"] + 86400, r["id"]),
+    )
+    soon = [r for r in records if r["start_ts"] > now]
+    blocks = [f"<b>即将开始 / 进行中的 IDO（{len(records)} 个）</b>\n时间为 UTC+8"]
+    n = 0
+    for title, group in (("🟢 <b>进行中</b>", live), ("⏳ <b>未开始</b>", soon)):
+        if not group:
+            continue
+        blocks.append(title)
+        for r in group:
+            n += 1
+            label = html.escape(short(r.get("watcher_label"))) if r.get("watcher_label") else ""
+            token = html.escape(short(r.get("token_name"))) if r.get("token_name") else "代币未知"
+            lines = [f"{n}. " + (f"<b>{label}</b> · " if label else "") + token]
+            if r.get("token_address"):
+                lines.append(f"   代币合约：<code>{html.escape(r['token_address'])}</code>")
+            start_ts, end_ts = r["start_ts"], r.get("end_ts")
+            if start_ts > now:
+                lines.append(f"   开始：{_fmt_ts_compact(start_ts)}（{fmt_duration(start_ts - now)}后）")
+                if end_ts:
+                    lines.append(f"   结束：{_fmt_ts_compact(end_ts)}")
+            else:
+                lines.append(f"   开始：{_fmt_ts_compact(start_ts)}（已开始 {fmt_duration(now - start_ts)}）")
+                if end_ts:
+                    lines.append(f"   结束：{_fmt_ts_compact(end_ts)}（还剩 {fmt_duration(end_ts - now)}）")
+                else:
+                    lines.append("   结束：未知")
+            tx_link = html.escape(BSCSCAN_TX + r["tx_hash"])
+            lines.append(f"   <a href=\"{tx_link}\">查看交易</a>")
+            blocks.append("\n".join(lines))
+    return blocks
+
+
 def help_text() -> str:
     return (
         "<b>BSC IDO 监控机器人</b>\n\n"
@@ -1540,9 +1964,16 @@ def help_text() -> str:
         "/del 地址 - 删除一个地址\n"
         "/pause 地址 - 暂停一个地址\n"
         "/resume 地址 - 恢复一个地址\n"
+        "/upcoming - 查看即将开始 / 进行中的 IDO\n"
+        "/remind [分钟|off] - IDO 开始提醒设置\n"
         "/checktx 交易哈希 - 检查某笔交易能否被当前聊天命中\n"
         "/history [N] - 查看最近 N 条 IDO 历史（默认10）\n"
+        "/stats - 查看统计信息\n"
+        "/admin on|off - 群管理员模式（只有群管理员能改监控和设置）\n"
+        "/cleanup - 清理已删除地址的旧记录\n"
         "/status - 查看机器人运行状态\n\n"
+        f"<b>开始提醒</b>\n{html.escape(remind_setting_text(REMIND_BEFORE_MINUTES))}（默认），"
+        "提醒会回复在原推送下面。用 /remind 可以按聊天修改。\n\n"
         "<b>批量导入格式</b>\n"
         "直接发送：\n"
         "<code>/import\n"
@@ -1570,15 +2001,16 @@ def render_notify_message(
     tx_link = BSCSCAN_TX + tx_hash
     group_line = f"加入<a href=\"{html.escape(GROUP_LINK)}\">{html.escape(GROUP_NAME)}</a> 获取最新消息"
 
-    token_name_safe = html.escape(token_name) if token_name else None
+    token_name_safe = html.escape(short(token_name)) if token_name else None
     token_addr_safe = html.escape(token_address) if token_address else None
     start_str = html.escape(_fmt_ts_short(start_ts)) if start_ts else None
     end_str = html.escape(_fmt_ts_short(end_ts)) if end_ts else None
     tx_link_safe = html.escape(tx_link)
+    label = short(watcher.label)
 
     # --- 中文 ---
-    if watcher.label:
-        cn_title = f"<b>{html.escape(watcher.label)}  部署新的IDO合约</b>"
+    if label:
+        cn_title = f"<b>{html.escape(label)}  部署新的IDO合约</b>"
     else:
         cn_title = "<b>部署新的IDO合约</b>"
     cn = [cn_title]
@@ -1596,8 +2028,8 @@ def render_notify_message(
     cn.append(f"TX：{tx_link_safe}")
 
     # --- English ---
-    if watcher.label:
-        en_title = f"<b>{html.escape(watcher.label)}  New IDO Contract Deployed</b>"
+    if label:
+        en_title = f"<b>{html.escape(label)}  New IDO Contract Deployed</b>"
     else:
         en_title = "<b>New IDO Contract Deployed</b>"
     en = [en_title]
@@ -1630,12 +2062,57 @@ def rpc_failover_hint() -> str:
     return "可以在 BSC_RPC_URL 里用逗号分隔多填几个 RPC 作为备用。"
 
 
+def rpc_error_kind(err: BaseException) -> str:
+    """把 RPC 报错归成用户看得懂的一句话（详细报错打码后写日志，/status 里也能看到）。"""
+    if isinstance(err, (asyncio.TimeoutError, TimeoutError, requests.Timeout)):
+        return "节点响应超时"
+    if isinstance(err, requests.HTTPError):
+        status = getattr(err.response, "status_code", None)
+        if status in (401, 403):
+            return "节点拒绝访问，Key 可能无效或被停用"
+        if status == 429:
+            return "节点限流，请求太频繁"
+        if status and status >= 500:
+            return f"节点服务异常（HTTP {status}）"
+        return f"节点返回 HTTP {status}" if status else "节点返回错误"
+    if isinstance(err, requests.ConnectionError):
+        return "连不上节点"
+    text = str(err).lower()
+    if "timed out" in text or "timeout" in text:
+        return "节点响应超时"
+    if "429" in text or "too many requests" in text or "rate limit" in text:
+        return "节点限流，请求太频繁"
+    return "节点返回错误"
+
+
 def rpc_unavailable_text(err: BaseException) -> str:
-    """命令里读最新区块失败时回给用户的提示（纯文本，RPC 地址和报错都已打码）。"""
+    """命令里查链失败时回给用户的提示（纯文本，不带原始报错）。"""
     return (
-        f"⚠️ RPC（{current_rpc_label()}）连接异常，无法获取最新区块：{rpc_error_message(err)}\n"
-        f"{rpc_failover_hint()}"
+        f"⚠️ 链上节点暂时不可用（{rpc_error_kind(err)}），请稍后再试。\n"
+        "机器人会自动切换备用节点，发 /status 可以查看详情。"
     )
+
+
+# 命令里查链最多等多久（秒）：单个请求（读最新区块）/ 要查好几次的（/checktx、/debugtx）。
+# 超时就先回复用户（后台的请求自己结束），不让用户干等（以前 RPC 卡住时要等将近 50 秒）
+COMMAND_TIMEOUT = max(RPC_TIMEOUT + 5, 20.0)
+TX_COMMAND_TIMEOUT = max(RPC_TIMEOUT * 3, 60.0)
+
+
+async def run_chain_query(update: Update, func, *args, timeout: float = COMMAND_TIMEOUT):
+    """命令里查链：先显示「正在输入…」，在后台线程里查，超过 timeout 秒抛 asyncio.TimeoutError。"""
+    if update.effective_chat:
+        try:
+            await update.effective_chat.send_action(ChatAction.TYPING)
+        except Exception:
+            pass
+    return await asyncio.wait_for(asyncio.to_thread(func, *args), timeout)
+
+
+def remind_setting_text(minutes: int) -> str:
+    if minutes <= 0:
+        return "不提醒"
+    return f"开始前 {minutes} 分钟和开始时各提醒一次"
 
 
 def rpc_status_lines() -> List[str]:
@@ -1711,7 +2188,7 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     label = " ".join(context.args[1:]).strip()
     try:
-        latest = await asyncio.to_thread(get_latest_block)
+        latest = await run_chain_query(update, get_latest_block)
     except Exception as e:
         logger.error("cmd_add: 获取最新区块失败: %s", rpc_error_message(e))
         await update.message.reply_text(rpc_unavailable_text(e))
@@ -1721,7 +2198,8 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     ok, msg = add_watcher(update.effective_chat.id, address, label, start_from)
     if ok:
         await update.message.reply_text(
-            f"✅ 已添加监控\n地址：<code>{address}</code>\n备注：<code>{html.escape(label or '-')}</code>\n起扫区块：<code>{start_from}</code>",
+            f"✅ 已添加监控\n地址：<code>{address}</code>\n备注：<code>{html.escape(short(label) or '-')}</code>\n"
+            f"起扫区块：<code>{start_from + 1}</code>",
             parse_mode=ParseMode.HTML,
         )
     else:
@@ -1757,6 +2235,10 @@ async def cmd_pause(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     if not update.message or not update.effective_chat:
         return
+    # 暂停 = 这个群收不到这个地址的推送，和删除一样要管理员（开了管理员模式时）
+    if not await check_admin(update):
+        await update.message.reply_text("仅管理员可执行此操作。")
+        return
 
     if not context.args:
         await update.message.reply_text("用法：/pause 地址")
@@ -1776,6 +2258,10 @@ async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not await _check_whitelist(update):
         return
     if not update.message or not update.effective_chat:
+        return
+    # 暂停 = 这个群收不到这个地址的推送，和删除一样要管理员（开了管理员模式时）
+    if not await check_admin(update):
+        await update.message.reply_text("仅管理员可执行此操作。")
         return
 
     if not context.args:
@@ -1803,17 +2289,18 @@ async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("当前聊天还没有添加任何监控地址。")
         return
 
-    lines = ["<b>当前监控列表</b>"]
+    lines = [f"<b>当前监控列表（{len(watchers)} 个）</b>"]
     for i, w in enumerate(watchers, start=1):
         status = "启用" if w.enabled else "暂停"
-        label = w.label or "-"
+        label = short(w.label) or "-"
         lines.append(
             f"{i}. <code>{html.escape(w.address)}</code>\n"
             f"   备注：<code>{html.escape(label)}</code>\n"
             f"   状态：<b>{status}</b>\n"
             f"   已扫到：<code>{w.last_scanned_block}</code>"
         )
-    await update.message.reply_text("\n\n".join(lines), parse_mode=ParseMode.HTML)
+    # 地址多了一条消息放不下（上限 4096 字），按地址分成几条发
+    await reply_blocks(update.message, lines)
 
 
 def parse_import_payload(text: str) -> List[Tuple[str, str]]:
@@ -1885,7 +2372,7 @@ async def cmd_import(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
 
     try:
-        latest = await asyncio.to_thread(get_latest_block)
+        latest = await run_chain_query(update, get_latest_block)
     except Exception as e:
         logger.error("cmd_import: 获取最新区块失败: %s", rpc_error_message(e))
         await update.message.reply_text(rpc_unavailable_text(e))
@@ -1906,13 +2393,17 @@ async def cmd_import(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if added:
         lines.append("\n<b>新增：</b>")
         for addr, label in added[:30]:
-            lines.append(f"- <code>{html.escape(addr)}</code>  <code>{html.escape(label or '-')}</code>")
+            lines.append(f"- <code>{html.escape(addr)}</code>  <code>{html.escape(short(label) or '-')}</code>")
+        if len(added) > 30:
+            lines.append(f"……还有 {len(added) - 30} 个，发 /list 查看")
     if existed:
         lines.append("\n<b>已存在/跳过：</b>")
         for addr, label in existed[:30]:
-            lines.append(f"- <code>{html.escape(addr)}</code>  <code>{html.escape(label or '-')}</code>")
+            lines.append(f"- <code>{html.escape(addr)}</code>  <code>{html.escape(short(label) or '-')}</code>")
+        if len(existed) > 30:
+            lines.append(f"……还有 {len(existed) - 30} 个")
 
-    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+    await reply_blocks(update.message, lines, sep="\n")
 
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1923,21 +2414,23 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
     rpc_lines = "\n".join(rpc_status_lines())
     try:
-        latest = await asyncio.to_thread(get_latest_block)
-        chain_id = await asyncio.to_thread(probe_chain_id)
+        latest = await run_chain_query(update, get_latest_block)
+        chain_id = await run_chain_query(update, probe_chain_id)
     except Exception as e:
         detail = rpc_error_message(e)
         logger.error("cmd_status: 读取链上状态失败: %s", detail)
         await update.message.reply_text(
             "<b>机器人状态</b>\n"
             f"{rpc_lines}\n"
-            f"❌ 读取链上状态失败：<code>{html.escape(detail)}</code>\n"
+            f"❌ 读取链上状态失败（{html.escape(rpc_error_kind(e))}）：<code>{html.escape(detail)}</code>\n"
             f"{html.escape(rpc_failover_hint())}",
             parse_mode=ParseMode.HTML,
         )
         return
 
     count = enabled_count()
+    pending = outbox_count()
+    pending_line = f"待发送消息：<code>{pending}</code>（被 Telegram 限流等，排队补发中）\n" if pending else ""
     chain_note = "（BSC）" if chain_id == 56 else " ⚠️ 不是 BSC 主网"
     await update.message.reply_text(
         "<b>机器人状态</b>\n"
@@ -1945,6 +2438,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         f"链：chainId <code>{chain_id}</code>{chain_note}\n"
         f"最新区块：<code>{latest}</code>\n"
         f"启用监控数量：<code>{count}</code>\n"
+        f"{pending_line}"
         f"扫描间隔：<code>{SCAN_INTERVAL}s</code>\n"
         f"确认块：<code>{CONFIRMATIONS}</code>\n"
         f"区块分片：<code>{BLOCK_CHUNK}</code>\n"
@@ -1962,7 +2456,7 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
     stats = get_stats(chat_id)
     try:
-        latest = await asyncio.to_thread(get_latest_block)
+        latest = await run_chain_query(update, get_latest_block)
     except Exception as e:
         logger.error("cmd_stats: 获取最新区块失败: %s", rpc_error_message(e))
         await update.message.reply_text(rpc_unavailable_text(e))
@@ -2005,7 +2499,7 @@ async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     arg = (context.args[0].lower() if context.args else "").strip()
     if arg in ("on", "1", "开"):
         set_admin_only(chat.id, True)
-        await update.message.reply_text("✅ 已开启管理员模式，仅管理员可 /add /del /import。")
+        await update.message.reply_text("✅ 已开启管理员模式，仅管理员可 /add /del /import /pause /resume /remind。")
     elif arg in ("off", "0", "关"):
         set_admin_only(chat.id, False)
         await update.message.reply_text("✅ 已关闭管理员模式，所有人可操作。")
@@ -2014,7 +2508,7 @@ async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text(
             f"当前管理员模式：<b>{current}</b>\n\n"
             "用法：\n"
-            "/admin on - 开启（仅管理员可 /add /del /import）\n"
+            "/admin on - 开启（仅管理员可 /add /del /import /pause /resume /remind）\n"
             "/admin off - 关闭（所有人可操作）",
             parse_mode=ParseMode.HTML,
         )
@@ -2057,8 +2551,8 @@ async def cmd_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     lines = [f"<b>最近 {len(records)} 条 IDO 记录</b>"]
     for i, r in enumerate(records, start=1):
-        label = html.escape(r.get("watcher_label") or "")
-        token = html.escape(r.get("token_name") or "未知")
+        label = html.escape(short(r.get("watcher_label")))
+        token = html.escape(short(r.get("token_name")) or "未知")
         ido_addr = html.escape(r["ido_address"])
         tx_link = BSCSCAN_TX + r["tx_hash"]
         dt = datetime.fromtimestamp(r["detected_at"], tz=timezone.utc).astimezone(
@@ -2074,16 +2568,66 @@ async def cmd_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         entry += f"   时间：{html.escape(time_str)} UTC+8"
         lines.append(entry)
 
-    text = "\n\n".join(lines)
-    if len(text) > 4000:
-        for i in range(0, len(text), 4000):
-            await update.message.reply_text(
-                text[i:i + 4000],
-                parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
-            )
+    # 按条分成几条消息发：按字数硬切会切断 HTML 标签，Telegram 整条拒收（以前 16 条以上就没回复）
+    await reply_blocks(update.message, lines)
+
+
+async def cmd_upcoming(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _check_whitelist(update):
+        return
+    if not update.message or not update.effective_chat:
+        return
+    now = current_unix()
+    records = get_upcoming_idos(update.effective_chat.id, now)
+    if not records:
+        await update.message.reply_text(
+            "暂时没有即将开始或进行中的 IDO。\n（只统计本聊天推送过、解析到开始时间的 IDO，全部记录用 /history 查看）"
+        )
+        return
+    await reply_blocks(update.message, render_upcoming(records, now))
+
+
+async def cmd_remind(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _check_whitelist(update):
+        return
+    if not update.message or not update.effective_chat:
+        return
+    chat_id = update.effective_chat.id
+    arg = (context.args[0].strip().lower() if context.args else "")
+    if not arg:
+        current = chat_remind_minutes(chat_id)
+        await update.message.reply_text(
+            f"当前聊天的 IDO 开始提醒：<b>{html.escape(remind_setting_text(current))}</b>\n\n"
+            "用法：\n"
+            "/remind 10 - 开始前 10 分钟和开始时各提醒一次（1～1440 分钟）\n"
+            "/remind off - 不提醒\n"
+            f"/remind on - 开启（{html.escape(remind_setting_text(REMIND_BEFORE_MINUTES or 10))}）\n\n"
+            "提醒会回复在原推送下面；监控地址暂停或删除后，它的 IDO 不再提醒。",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    if not await check_admin(update):
+        await update.message.reply_text("仅管理员可执行此操作。")
+        return
+    if arg in ("off", "0", "关"):
+        minutes = 0
+    elif arg in ("on", "开"):
+        minutes = REMIND_BEFORE_MINUTES or 10
+        if REMIND_BEFORE_MINUTES:
+            # 回到默认设置（以后改了 REMIND_BEFORE_MINUTES 也跟着变）
+            set_chat_remind(chat_id, None)
+            await update.message.reply_text(f"✅ 已开启：{remind_setting_text(minutes)}。")
+            return
     else:
-        await update.message.reply_text(text, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+        try:
+            minutes = int(arg)
+        except ValueError:
+            minutes = -1
+        if not 1 <= minutes <= 1440:
+            await update.message.reply_text("用法：/remind 分钟数（1～1440）、/remind off 或 /remind on")
+            return
+    set_chat_remind(chat_id, minutes)
+    await update.message.reply_text(f"✅ 已设置：{remind_setting_text(minutes)}。")
 
 
 async def cmd_checktx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2102,16 +2646,22 @@ async def cmd_checktx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     try:
-        ok, text = await asyncio.to_thread(analyze_tx_match_for_chat, update.effective_chat.id, tx_hash)
+        ok, text, buttons = await run_chain_query(
+            update, analyze_tx_match_for_chat, update.effective_chat.id, tx_hash, timeout=TX_COMMAND_TIMEOUT
+        )
+    except TransactionNotFound:
+        await update.message.reply_text("找不到这笔交易：哈希可能不对，或者交易还没上链。")
+        return
     except Exception as e:
-        logger.exception("checktx 失败 tx=%s err=%s", tx_hash, e)
-        await update.message.reply_text(f"检查失败：{rpc_error_message(e)}")
+        logger.error("checktx 失败 tx=%s err=%s", tx_hash, rpc_error_message(e))
+        await update.message.reply_text(rpc_unavailable_text(e))
         return
 
     await update.message.reply_text(
         text,
         parse_mode=ParseMode.HTML,
         disable_web_page_preview=True,
+        reply_markup=buttons_markup(buttons),
     )
 
 
@@ -2261,25 +2811,13 @@ async def cmd_debugtx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await update.message.reply_text("交易哈希格式不正确，请输入 0x 开头的 66 位哈希。")
         return
     try:
-        text = await asyncio.to_thread(debug_tx_parsing, tx_hash)
+        text = await run_chain_query(update, debug_tx_parsing, tx_hash, timeout=TX_COMMAND_TIMEOUT)
     except Exception as e:
-        logger.exception("debugtx 失败 tx=%s err=%s", tx_hash, e)
+        logger.error("debugtx 失败 tx=%s err=%s", tx_hash, rpc_error_message(e))
         await update.message.reply_text(f"调试失败：{rpc_error_message(e)}")
         return
-    # 分段发送，避免超长
-    if len(text) > 4000:
-        for i in range(0, len(text), 4000):
-            await update.message.reply_text(
-                text[i:i + 4000],
-                parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
-            )
-    else:
-        await update.message.reply_text(
-            text,
-            parse_mode=ParseMode.HTML,
-            disable_web_page_preview=True,
-        )
+    # 超长时按行分成几条发（每行的标签都是完整的，不会切断）
+    await reply_blocks(update.message, text.split("\n"), sep="\n")
 
 
 # =========================
@@ -2322,15 +2860,15 @@ async def fetch_ido_details(ido_address: str, tx_hash: str) -> dict:
     }
 
 
-async def notify_new_ido(
-    application: Application,
+def queue_alert(
     watcher: Watcher,
     ido_address: str,
     tx_hash: str,
     block_number: int,
     log_index: int,
     details: dict,
-) -> None:
+) -> bool:
+    """生成推送内容，和「已处理」、历史记录一起存库，放进待发送队列。已经处理过的返回 False。"""
     text = render_notify_message(
         watcher=watcher,
         ido_address=ido_address,
@@ -2338,27 +2876,170 @@ async def notify_new_ido(
         block_number=block_number,
         **details,
     )
-    await application.bot.send_message(
-        chat_id=watcher.chat_id,
-        text=text,
-        parse_mode=ParseMode.HTML,
-        disable_web_page_preview=True,
-    )
-    mark_processed(watcher.id, tx_hash, log_index)
-    save_ido_history(
-        watcher_id=watcher.id,
-        chat_id=watcher.chat_id,
-        factory_address=watcher.address,
-        ido_address=ido_address,
-        tx_hash=tx_hash,
-        block_number=block_number,
-        log_index=log_index,
-        token_address=details["token_address"],
-        token_name=details["token_name"],
-        start_ts=details["start_ts"],
-        end_ts=details["end_ts"],
-    )
-    logger.info("发现新 IDO: factory=%s ido=%s tx=%s", watcher.address, ido_address, tx_hash)
+    buttons = alert_buttons(tx_hash, details.get("token_address"))
+    if not record_alert(watcher, ido_address, tx_hash, block_number, log_index, details, text, buttons):
+        return False
+    logger.info("发现新 IDO: factory=%s ido=%s tx=%s chat=%s", watcher.address, ido_address, tx_hash, watcher.chat_id)
+    return True
+
+
+# =========================
+# 待发送队列：推送 / 提醒先存库，再一条条发
+# =========================
+_KIND_NAMES = {"alert": "推送", "remind": "提醒"}
+_chat_hold: Dict[int, float] = {}  # 被 Telegram 限流的聊天：这个时间（time.time()）之前先不发
+_draining = False
+
+
+def retry_after_seconds(err: RetryAfter) -> float:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # PTB 22 读 retry_after 会提示以后改成 timedelta
+        value = err.retry_after
+    return value.total_seconds() if isinstance(value, timedelta) else float(value)
+
+
+async def send_outbox_row(application: Application, row: sqlite3.Row) -> bool:
+    """
+    发一条待发消息，返回要不要马上再发一次（群升级转到新 ID、去掉被拒的按钮后是 True）。
+    每种结果都会让这条消息离开「马上要发」的状态（发出 / 丢弃 / 推迟 / 转到新群），不会原地打转：
+    - 发出去：从队列删掉；推送记下消息 ID，之后的提醒回复在它下面
+    - Telegram 限流（429）：这个聊天按要求等一会儿再发，别的聊天照发
+    - 群升级成超级群：监控、历史、待发消息都转到新 ID，下一轮发到新群
+    - 机器人被踢出群 / 被用户屏蔽 / 聊天不存在：这个聊天的待发消息都丢掉
+    - Telegram 拒收这一条：带按钮的先去掉按钮重发；还不行（格式等问题，重发也没用）就丢掉这一条
+    - 网络错误等：5 秒、10 秒、20 秒……后重发，过期（推送 24 小时，提醒过了开始时间）就不发了
+    """
+    chat_id = row["chat_id"]
+    kind = _KIND_NAMES.get(row["kind"], row["kind"])
+    if row["expires_at"] and row["expires_at"] < time.time():
+        outbox_delete(row["id"])
+        logger.warning("%s过期没发出去，不再发送：chat=%s 已重试 %d 次 %s", kind, chat_id, row["attempts"], row["last_error"] or "")
+        return False
+    reply_to = None
+    if row["kind"] == "remind" and row["history_id"]:
+        reply_to = history_message_id(row["history_id"])
+    try:
+        msg = await application.bot.send_message(
+            chat_id=chat_id,
+            text=row["text"],
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+            reply_markup=buttons_markup(row["buttons"]),
+            reply_parameters=ReplyParameters(message_id=reply_to, allow_sending_without_reply=True)
+            if reply_to
+            else None,
+        )
+    except RetryAfter as e:
+        wait = retry_after_seconds(e) + 1
+        _chat_hold[chat_id] = time.time() + wait
+        logger.warning("Telegram 限流：chat %s 要等 %.0f 秒，%s排队稍后再发", chat_id, wait, kind)
+        return False
+    except ChatMigrated as e:
+        moved = migrate_chat(chat_id, e.new_chat_id)
+        logger.warning("群 %s 已升级为超级群 %s：%d 个监控地址和待发消息已转到新群", chat_id, e.new_chat_id, moved)
+        return True
+    except Forbidden as e:
+        dropped = outbox_drop_chat(chat_id)
+        logger.warning("没法给 chat %s 发消息（%s），丢弃这个聊天的 %d 条待发消息", chat_id, e, dropped)
+        return False
+    except BadRequest as e:
+        if "chat not found" in str(e).lower():
+            dropped = outbox_drop_chat(chat_id)
+            logger.warning("chat %s 不存在（%s），丢弃这个聊天的 %d 条待发消息", chat_id, e, dropped)
+        elif row["buttons"]:
+            # 可能是按钮的问题（比如 BSCSCAN_TX 填的不是 https 链接）：去掉按钮马上重发，不能因为按钮丢了推送
+            outbox_strip_buttons(row["id"])
+            logger.warning("Telegram 拒收这条%s（%s），去掉按钮重发：chat=%s", kind, e, chat_id)
+            return True
+        else:
+            outbox_delete(row["id"])
+            logger.error("Telegram 拒收这条%s（重发也没用，丢弃）：chat=%s err=%s", kind, chat_id, e)
+        return False
+    except Exception as e:
+        attempts = row["attempts"] + 1
+        delay = min(OUTBOX_RETRY_BASE * 2 ** (attempts - 1), OUTBOX_RETRY_MAX)
+        outbox_retry_later(row["id"], attempts, time.time() + delay, redact(e)[:300])
+        logger.warning("%s发送失败（第 %d 次），%d 秒后重发：chat=%s err=%s", kind, attempts, delay, chat_id, e)
+        return False
+    outbox_delete(row["id"])
+    message_id = getattr(msg, "message_id", None)
+    if row["kind"] == "alert" and row["history_id"] and message_id:
+        set_history_message_id(row["history_id"], message_id)
+    return False
+
+
+async def drain_outbox(application: Application) -> None:
+    """
+    把待发送队列里现在能发的都发出去：同一个聊天按入队顺序一条条发，不同聊天轮流发、互不耽误。
+    同一时间只有一个在发：另一个调用直接返回，正在发的这个会接着把新入队的也发掉。
+    """
+    global _draining
+    if _draining:
+        return
+    _draining = True
+    # 这一轮每条消息处理过几次：正常只处理一次（万一还排在最前面，留到下一轮，不在这里死循环）；
+    # 群升级转到新 ID 的可以马上再发（最多 3 次）
+    handled: Dict[int, int] = {}
+    again: set = set()
+    try:
+        while True:
+            now = time.time()
+            heads = [
+                r for r in outbox_heads()
+                if (r["id"] not in handled or (r["id"] in again and handled[r["id"]] < 3))
+                and r["next_try_at"] <= now
+                and _chat_hold.get(r["chat_id"], 0) <= now
+            ]
+            if not heads:
+                return
+            for row in heads:
+                handled[row["id"]] = handled.get(row["id"], 0) + 1
+                again.discard(row["id"])
+                if await send_outbox_row(application, row):
+                    again.add(row["id"])
+    finally:
+        _draining = False
+
+
+def kick_outbox(application: Application) -> None:
+    """有新消息入队：在后台马上开始发，不耽误扫描。"""
+    application.create_task(drain_outbox(application), name="drain_outbox")
+
+
+async def outbox_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """定时看一眼：限流 / 网络错误后推迟的消息到时间了就发。"""
+    if not _draining and outbox_count():
+        kick_outbox(context.application)
+
+
+# =========================
+# IDO 开始提醒
+# =========================
+async def check_reminders(application: Application) -> int:
+    """到时间的提醒放进待发送队列：开始前 N 分钟（每个聊天可用 /remind 改）、开始时各一次。返回入队数。"""
+    now = current_unix()
+    finish_reminders_before(now)
+    queued = 0
+    for row in due_reminders(now):
+        minutes = REMIND_BEFORE_MINUTES if row["chat_remind"] is None else max(int(row["chat_remind"]), 0)
+        if minutes <= 0:
+            continue  # 这个聊天关了提醒
+        start_ts = row["start_ts"]
+        buttons = alert_buttons(row["tx_hash"], row["token_address"])
+        if now >= start_ts:
+            queue_reminder(row, 2, render_reminder(row, True, now), buttons, start_ts + REMIND_START_GRACE)
+            queued += 1
+        elif row["remind_stage"] == 0 and now >= start_ts - minutes * 60:
+            queue_reminder(row, 1, render_reminder(row, False, now), buttons, start_ts)
+            queued += 1
+    if queued:
+        logger.info("IDO 开始提醒：%d 条入队", queued)
+        kick_outbox(application)
+    return queued
+
+
+async def reminder_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    await check_reminders(context.application)
 
 
 def catchup_floor(safe_latest: int) -> Optional[int]:
@@ -2390,6 +3071,7 @@ async def push_new_idos(
 ) -> None:
     """处理一段 eth_getLogs 的结果：按区块顺序推送给监控这个工厂的聊天（已推送过的跳过）。"""
     events = []
+    queued = 0
     for log in logs:
         try:
             ido_address, tx_hash, block_number, log_index = parse_new_ido_log(log)
@@ -2414,9 +3096,12 @@ async def push_new_idos(
         details = await fetch_ido_details(ido_address, tx_hash)
         for watcher in targets:
             try:
-                await notify_new_ido(application, watcher, ido_address, tx_hash, block_number, log_index, details)
+                queued += queue_alert(watcher, ido_address, tx_hash, block_number, log_index, details)
             except Exception as e:
                 logger.exception("处理日志失败 watcher=%s err=%s", watcher.address, e)
+    if queued:
+        # 先存库再发：发送失败（Telegram 限流、群升级、网络抖动）会排队重发，不会丢
+        kick_outbox(application)
 
 
 async def scan_watchers(
@@ -2514,6 +3199,38 @@ async def scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 # =========================
 # 启动
 # =========================
+async def on_chat_migrated(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """普通群升级成超级群（chat_id 会变）：Telegram 会在新旧两个群各发一条通知，收到就把数据转到新 ID。"""
+    msg = update.effective_message
+    if not msg:
+        return
+    if msg.migrate_to_chat_id:
+        old_id, new_id = msg.chat.id, msg.migrate_to_chat_id
+    elif msg.migrate_from_chat_id:
+        old_id, new_id = msg.migrate_from_chat_id, msg.chat.id
+    else:
+        return
+    moved = migrate_chat(old_id, new_id)
+    if moved:
+        logger.info("群 %s 已升级为超级群 %s：%d 个监控地址已转到新群", old_id, new_id, moved)
+    kick_outbox(context.application)
+
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """统一兜底：命令出错时告诉用户（以前出错就没有任何回复），详细报错打码后写日志。"""
+    err = context.error
+    if update is None and isinstance(err, NetworkError) and not isinstance(err, BadRequest):
+        # 拉取消息时偶发的网络错误，PTB 会自己重试
+        logger.warning("Telegram 网络错误（会自动重试）：%s", err)
+        return
+    logger.error("处理出错: %s", err, exc_info=err)
+    if isinstance(update, Update) and update.effective_message:
+        try:
+            await update.effective_message.reply_text("⚠️ 出错了，请稍后再试。")
+        except Exception:
+            pass
+
+
 async def post_init(application: Application) -> None:
     """启动时设置 Telegram 菜单命令列表。"""
     await application.bot.set_my_commands([
@@ -2524,8 +3241,10 @@ async def post_init(application: Application) -> None:
         BotCommand("del", "删除监控地址"),
         BotCommand("pause", "暂停监控地址"),
         BotCommand("resume", "恢复监控地址"),
-        BotCommand("checktx", "检查交易是否命中"),
+        BotCommand("upcoming", "即将开始 / 进行中的 IDO"),
         BotCommand("history", "查看 IDO 历史记录"),
+        BotCommand("remind", "开始提醒设置"),
+        BotCommand("checktx", "检查交易是否命中"),
         BotCommand("stats", "查看统计信息"),
         BotCommand("admin", "管理员模式开关"),
         BotCommand("cleanup", "清理旧数据"),
@@ -2553,9 +3272,16 @@ def build_app() -> Application:
     app.add_handler(CommandHandler("admin", cmd_admin))
     app.add_handler(CommandHandler("cleanup", cmd_cleanup))
     app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("upcoming", cmd_upcoming))
+    app.add_handler(CommandHandler("remind", cmd_remind))
+    app.add_handler(MessageHandler(filters.StatusUpdate.MIGRATE, on_chat_migrated))
+    app.add_error_handler(on_error)
 
     # 周期扫描
     app.job_queue.run_repeating(scan_job, interval=SCAN_INTERVAL, first=3)
+    # 待发送队列（限流 / 网络错误后推迟的消息）、IDO 开始提醒
+    app.job_queue.run_repeating(outbox_job, interval=OUTBOX_INTERVAL, first=1)
+    app.job_queue.run_repeating(reminder_job, interval=REMIND_CHECK_SECONDS, first=5)
     return app
 
 
@@ -2578,12 +3304,16 @@ def main() -> None:
     else:
         logger.info("chainId: %s（BSC 主网）", BSC_CHAIN_ID)
     logger.info(
-        "机器人启动中... 扫描间隔=%ss 确认块=%s 区块分片=%s 回扫=%s",
+        "机器人启动中... 扫描间隔=%ss 确认块=%s 区块分片=%s 回扫=%s 开始提醒=%s",
         SCAN_INTERVAL,
         CONFIRMATIONS,
         BLOCK_CHUNK,
         RESCAN_BLOCKS,
+        remind_setting_text(REMIND_BEFORE_MINUTES),
     )
+    pending = outbox_count()
+    if pending:
+        logger.info("待发送队列里还有 %d 条消息，启动后接着发", pending)
     app = build_app()
     app.run_polling(drop_pending_updates=True)
 

@@ -26,6 +26,9 @@ event NewIDOContract(address indexed idoAddress);
 - 使用 SQLite 保存监控列表
 - 适合部署到 Railway
 - RPC 免 Key 即可用（默认免费的 `https://bsc-rpc.publicnode.com`），可配多个，出错自动切换（见下方「RPC 设置」）
+- IDO 开始前（默认 10 分钟）和开始时各提醒一次，提醒回复在原推送下面；`/upcoming` 查看即将开始 / 进行中的 IDO
+- 推送下面带按钮：一键复制代币合约、在 BscScan 查看交易 / 代币
+- 推送不会丢：先存库再发，Telegram 限流（每个群每分钟最多 20 条）、群升级成超级群、网络抖动时排队补发（见下方「推送和提醒」）
 
 ---
 
@@ -67,6 +70,8 @@ DEFAULT_LOOKBACK=0
 LOG_LEVEL=INFO
 ```
 
+`SCAN_INTERVAL` 是扫描间隔（秒），不填默认 5 秒（以前是 180 秒，推送最多会晚 3 分钟）。
+
 以下几个可以不填，不填就用默认值：
 
 | 变量 | 默认 | 说明 |
@@ -74,6 +79,8 @@ LOG_LEVEL=INFO
 | `BSC_RPC_URL` | `https://bsc-rpc.publicnode.com` | BSC RPC，可逗号分隔多个、按顺序用，末尾总会自动加 publicnode 兜底，出错自动切换（见「RPC 设置」） |
 | `RPC_TIMEOUT` | `15` | 单个 RPC 请求的超时（秒）。扫描时超时 / 出错不重试，直接算这一轮失败，好尽快切换；推送详情和命令会再试 2 次 |
 | `RESCAN_BLOCKS` | `20` | 每轮往回多扫的区块数，补上公共 RPC 偶尔漏掉的日志（已推送过的不会重复推送）。`0` = 不回扫 |
+| `REMIND_BEFORE_MINUTES` | `10` | IDO 开始前多少分钟提醒（开始时还会再提醒一次），每个聊天可以用 `/remind` 单独改。`0` = 默认不提醒 |
+| `BSCSCAN_TOKEN` | `https://bscscan.com/token/` | 推送下面「代币」按钮的链接前缀（交易按钮用 `BSCSCAN_TX`，默认 `https://bscscan.com/tx/`） |
 | `MAX_CATCHUP_BLOCKS` | `192000` | 落后太多时最多补扫多少块（约 1 天）。更早的积压跳过，免得一次推出一大堆过期 IDO。`0` = 全部补扫 |
 
 ### 4）挂载 Volume
@@ -108,16 +115,21 @@ python bsc_ido_tg_bot.py
 
 ## 机器人命令
 
-- `/start`
-- `/help`
-- `/chatid`
-- `/add 0x地址 备注`
-- `/import`
-- `/list`
-- `/del 0x地址`
-- `/pause 0x地址`
-- `/resume 0x地址`
-- `/status`
+- `/start`、`/help`：显示帮助
+- `/chatid`：查看当前聊天 ID
+- `/add 0x地址 备注`：添加监控地址
+- `/import`：批量导入（格式见下）
+- `/list`：查看监控列表（地址多时自动分成几条发）
+- `/del 0x地址`：删除
+- `/pause 0x地址` / `/resume 0x地址`：暂停 / 恢复
+- `/upcoming`：查看即将开始 / 进行中的 IDO，带倒计时
+- `/remind`：查看开始提醒设置；`/remind 30` 改成开始前 30 分钟，`/remind off` 关闭，`/remind on` 开启
+- `/history [N]`：最近 N 条 IDO 记录（默认 10，最多 50）
+- `/checktx 0x交易哈希`：检查某笔交易能不能被当前聊天命中
+- `/stats`：统计信息
+- `/admin on|off`：群管理员模式。开启后只有群管理员能 `/add /del /import /pause /resume /remind`
+- `/cleanup`：清理已删除地址的旧记录
+- `/status`：机器人运行状态（RPC、最新区块、待发送消息数等）
 
 ---
 
@@ -155,6 +167,22 @@ event NewIDOContract(address indexed idoAddress);
 ```
 
 如果你想监控的是 **EOA 钱包直接部署合约**，那就不是这套逻辑了，要改成监控合约创建交易或 trace。
+
+---
+
+## 推送和提醒
+
+- **推送不会丢**：发现新 IDO 后先存进数据库里的待发送队列再发。
+  - Telegram 限流（每个群每分钟最多 20 条）：按 Telegram 要求的时间等一会儿再发，同一个群按顺序发，其他群照常推送；
+  - 普通群升级成超级群（chat_id 会变）：监控地址、群设置、历史记录和待发消息自动转到新群；
+  - 网络抖动：5 秒、10 秒、20 秒……后重发，24 小时内发不出去才放弃；
+  - 机器人被踢出群 / 被用户屏蔽：丢弃这个聊天的待发消息（日志里有记录）；
+  - 机器人重启后，没发完的接着发。
+- **开始提醒**：推送里解析到开始时间的 IDO，开始前 N 分钟（默认 10，`/remind` 按聊天修改）和开始时各提醒一次，
+  回复在原推送下面。发现时离开始已经不到 N 分钟的，只在开始时提醒；监控地址暂停或删除后不再提醒；
+  机器人停机错过的不补发。
+- **按钮**：推送和提醒下面有「复制代币合约」「交易」「代币」按钮。万一 Telegram 拒收按钮，会去掉按钮再发，不影响推送。
+- 命令查链时会显示「正在输入…」，节点卡住时最多等约 20 秒就回复「链上节点暂时不可用」，不会一直没反应。
 
 ---
 
