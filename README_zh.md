@@ -25,6 +25,7 @@ event NewIDOContract(address indexed idoAddress);
 - 支持暂停 / 恢复
 - 使用 SQLite 保存监控列表
 - 适合部署到 Railway
+- RPC 免 Key 即可用（默认免费的 `https://bsc-rpc.publicnode.com`），可配多个，出错自动切换（见下方「RPC 设置」）
 
 ---
 
@@ -58,7 +59,6 @@ event NewIDOContract(address indexed idoAddress);
 
 ```env
 BOT_TOKEN=你的TG机器人Token
-BSC_RPC_URL=你的BSC RPC
 DB_PATH=/data/watchers.db
 SCAN_INTERVAL=5
 CONFIRMATIONS=2
@@ -66,6 +66,15 @@ BLOCK_CHUNK=200
 DEFAULT_LOOKBACK=0
 LOG_LEVEL=INFO
 ```
+
+以下几个可以不填，不填就用默认值：
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `BSC_RPC_URL` | `https://bsc-rpc.publicnode.com` | BSC RPC，可逗号分隔多个、按顺序用，末尾总会自动加 publicnode 兜底，出错自动切换（见「RPC 设置」） |
+| `RPC_TIMEOUT` | `15` | 单次 RPC 调用超时（秒）。超时 / 出错不重试，直接算这一轮失败，好尽快切换 |
+| `RESCAN_BLOCKS` | `20` | 每轮往回多扫的区块数，补上公共 RPC 偶尔漏掉的日志（已推送过的不会重复推送）。`0` = 不回扫 |
+| `MAX_CATCHUP_BLOCKS` | `192000` | 落后太多时最多补扫多少块（约 1 天）。更早的积压跳过，免得一次推出一大堆过期 IDO。`0` = 全部补扫 |
 
 ### 4）挂载 Volume
 强烈建议给这个服务挂一个 Volume，并把挂载路径设为：
@@ -149,10 +158,30 @@ event NewIDOContract(address indexed idoAddress);
 
 ---
 
-## 推荐
+## RPC 设置
 
-BSC 上做日志监听时，尽量使用：
-- 支持 `eth_getLogs` 的 RPC
-- 或者 WebSocket RPC
+机器人靠 `eth_getLogs` 扫事件，所以 RPC 必须支持 `eth_getLogs`（用的是 HTTP(S) RPC，不是 WebSocket）。
 
-因为部分官方 Mainnet endpoint 默认关闭了 `eth_getLogs`。
+- **不填 `BSC_RPC_URL` 也能用**：默认走免费的 `https://bsc-rpc.publicnode.com`，不需要 Key，也没有会被用完的月度额度。
+- **可以填多个**，逗号分隔、按顺序用，末尾总会自动加 publicnode 兜底，例如：
+
+  ```env
+  BSC_RPC_URL=https://rpc.ankr.com/bsc/你的KEY,https://bsc-rpc.publicnode.com
+  ```
+
+- **自动切换**：当前 RPC 连续 3 轮出错（Key 被停用，比如 Ankr 报 `API key disabled`；额度用完；不支持 `eth_getLogs`；宕机）就自动换下一个，出错期间扫描进度不前进，换好后从原位置接着扫，不会漏推。启动时也会按顺序挑第一个能用的，不会因为一个 RPC 坏了就退出。
+- **`/status`** 会显示当前用的 RPC、切换了几次和原因、最近一次错误，以及 chainId（56 = BSC 主网）。
+- **Key 不会泄露**：日志、`/status` 和报错里的 RPC 地址都会自动打码（`https://rpc.ankr.com/bsc/***`），日志里的 Bot Token 也会打码。
+
+免费 RPC 实测（2026-11）：
+
+| RPC | 免 Key | `eth_getLogs` | 结论 |
+| --- | --- | --- | --- |
+| `https://bsc-rpc.publicnode.com` | ✅ | ✅ 几万块的范围也正常 | **推荐**，也是默认兜底 |
+| `https://bsc-dataseed.binance.org` | ✅ | ❌ 一律 `limit exceeded` | 扫不了事件，别填 |
+| `rpc.ankr.com/bsc` / BlockPI | 需要注册（免费）Key | — | 有 Key 后可写在前面，publicnode 兜底 |
+
+补扫相关：
+
+- 每轮会往回多扫 `RESCAN_BLOCKS`（默认 20）块：负载均衡的公共 RPC 偶尔把请求打到还没同步到最新块的节点，那几块的日志会被静默漏掉，下一轮回扫就能补上。已推送过的事件按记录去重，不会重复推送。
+- 机器人停了很久或 RPC 长时间不可用后恢复，最多补扫最近 `MAX_CATCHUP_BLOCKS`（默认约 1 天）的区块，更早的跳过（日志里会有一条 WARNING）。想全部补扫就设 `0`；积压很多时可以把 `BLOCK_CHUNK` 调大（如 `2000`），publicnode 一次查几千块没问题，补扫会快很多。

@@ -14,7 +14,9 @@ BSC IDO 监控 Telegram 机器人
 - 这个脚本默认假设“被监控地址”会发出如下事件：
     event NewIDOContract(address indexed idoAddress)
 - 你的样例日志正是这个模式，最适合用事件日志来做监控。
-- 需要一个支持 eth_getLogs 的 BSC RPC；部分官方 Mainnet RPC 默认禁用了 eth_getLogs。
+- 需要支持 eth_getLogs 的 BSC RPC。BSC_RPC_URL 可不填（默认免费的 https://bsc-rpc.publicnode.com），
+  也可逗号分隔多个，末尾总会自动加 publicnode 兜底；当前 RPC 连续 3 轮出错（Key 被停用 / 额度用完 /
+  不支持 eth_getLogs / 宕机）就自动换下一个，不会因为一个 RPC 坏了就停止监控。
 """
 
 from __future__ import annotations
@@ -29,15 +31,14 @@ import time
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
-from urllib.parse import urlparse
+from typing import Dict, List, Optional, Sequence, Tuple
+from urllib.parse import parse_qsl, urlsplit
 
 from dotenv import load_dotenv
 from telegram import BotCommand, Update
 from telegram.constants import ParseMode
 from telegram.ext import Application, ApplicationBuilder, CommandHandler, ContextTypes
 from web3 import Web3
-from web3.exceptions import Web3RPCError
 
 # 允许本地通过 .env 启动；Railway 会直接注入环境变量
 load_dotenv()
@@ -47,13 +48,28 @@ load_dotenv()
 # 配置
 # =========================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+# BSC RPC：可不填（默认用 PUBLIC_BSC_RPC）；也可逗号分隔多个、按顺序用，末尾总会自动加 PUBLIC_BSC_RPC 兜底
 BSC_RPC_URL = os.getenv("BSC_RPC_URL", "")
 DB_PATH = os.getenv("DB_PATH", "watchers.db")
 SCAN_INTERVAL = int(os.getenv("SCAN_INTERVAL", "180"))
 CONFIRMATIONS = int(os.getenv("CONFIRMATIONS", "2"))
-BLOCK_CHUNK = int(os.getenv("BLOCK_CHUNK", "200"))
+BLOCK_CHUNK = max(int(os.getenv("BLOCK_CHUNK", "200")), 1)
 DEFAULT_LOOKBACK = int(os.getenv("DEFAULT_LOOKBACK", "0"))
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+# 单次 RPC 调用超时（秒）。RPC 坏了要尽快报错，才能及时切到下一个
+RPC_TIMEOUT = float(os.getenv("RPC_TIMEOUT", "15"))
+# 每轮往回多扫的区块数：负载均衡的公共 RPC 偶尔会把 eth_getLogs 打到还没同步到最新块的节点，
+# 那几块的日志会被静默漏掉；下一轮回扫就能补上（已推送的按 processed_events 去重，不会重复推送）
+RESCAN_BLOCKS = max(int(os.getenv("RESCAN_BLOCKS", "20")), 0)
+# 落后太多时最多补扫多少块（默认 192000 ≈ 1 天，BSC 0.45 秒一块）。RPC 长时间不可用后恢复时，
+# 不会从几周前开始一段段追、把一堆过期的 IDO 当新消息推出去。0 = 不限制（全部补扫）
+MAX_CATCHUP_BLOCKS = max(int(os.getenv("MAX_CATCHUP_BLOCKS", "192000")), 0)
+
+# 免费公共 RPC（2026-11 实测免 Key，完整区块 / eth_getLogs（5 万块范围）都正常）：
+# BSC_RPC_URL 没填时就用它，填了别的也拿它兜底
+PUBLIC_BSC_RPC = "https://bsc-rpc.publicnode.com"
+# 当前 RPC 连续失败多少轮（读最新区块 / eth_getLogs 出错）就自动换下一个
+RPC_FAIL_SWITCH = 3
 
 BSCSCAN_TX = os.getenv("BSCSCAN_TX", "https://bscscan.com/tx/")
 BSCSCAN_ADDRESS = os.getenv("BSCSCAN_ADDRESS", "https://bscscan.com/address/")
@@ -68,16 +84,98 @@ ALLOWED_USERS: set[int] = {int(x.strip()) for x in _raw_whitelist.split(",") if 
 NEW_IDO_EVENT = "NewIDOContract(address)"
 OWNERSHIP_TRANSFERRED_EVENT = "OwnershipTransferred(address,address)"
 
-NEW_IDO_TOPIC = Web3.keccak(text=NEW_IDO_EVENT).hex()
-OWNERSHIP_TRANSFERRED_TOPIC = Web3.keccak(text=OWNERSHIP_TRANSFERRED_EVENT).hex()
+# 统一用带 0x 前缀的小写 hex：hexbytes>=1.0（web3>=7）的 .hex() 不带 0x，
+# 而不带 0x 的 topic 会被标准节点（geth / publicnode 等）以 "hex string without 0x prefix" 拒绝
+NEW_IDO_TOPIC = Web3.to_hex(Web3.keccak(text=NEW_IDO_EVENT))
+OWNERSHIP_TRANSFERRED_TOPIC = Web3.to_hex(Web3.keccak(text=OWNERSHIP_TRANSFERRED_EVENT))
 
 ADDRESS_RE = re.compile(r"0x[a-fA-F0-9]{40}")
 TX_HASH_RE = re.compile(r"0x[a-fA-F0-9]{64}")
 
-logging.basicConfig(
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-    level=getattr(logging, LOG_LEVEL, logging.INFO),
+
+# =========================
+# RPC 地址 / 打码
+# =========================
+def parse_rpc_urls(raw: str, fallback: str) -> List[str]:
+    """BSC_RPC_URL 可逗号分隔多个，按顺序使用；末尾自动补上兜底 RPC（已在列表里就不重复）。"""
+    urls: List[str] = []
+    for s in [*(raw or "").split(","), fallback or ""]:
+        s = s.strip().rstrip("/")
+        if s and s not in urls:
+            urls.append(s)
+    return urls
+
+
+def mask_rpc_url(url: str) -> str:
+    """
+    隐藏 RPC 地址里的 Key（日志 / /status 用）：路径里 ≥16 位的段和整个查询串换成 ***，用户名密码丢掉。
+    https://rpc.ankr.com/bsc/<key> → https://rpc.ankr.com/bsc/***
+    """
+    try:
+        u = urlsplit(str(url))
+        host = u.netloc.rsplit("@", 1)[-1]
+        if not u.scheme or not host:
+            return "***"
+        path = "/".join("***" if len(seg) >= 16 else seg for seg in u.path.split("/"))
+        if path == "/":
+            path = ""
+        return f"{u.scheme}://{host}{path}{'?***' if u.query else ''}"
+    except Exception:
+        return "***"
+
+
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s\"'\\<>]+")
+
+
+def mask_urls_in_text(text: str) -> str:
+    """把一段文字里出现的 URL 全部按 mask_rpc_url 打码（requests / web3 的报错里带完整请求地址，含 Key）。"""
+    return _URL_IN_TEXT_RE.sub(lambda m: mask_rpc_url(m.group(0)), str(text))
+
+
+def _url_secrets(url: str) -> List[str]:
+    """RPC 地址里可能是密钥的部分：路径里 ≥16 位的段、用户名密码、查询串及其中的值。"""
+    try:
+        u = urlsplit(url)
+    except Exception:
+        return [url]
+    parts = [seg for seg in u.path.split("/") if len(seg) >= 16]
+    if "@" in u.netloc:
+        parts.append(u.netloc.rsplit("@", 1)[0])
+    if u.query:
+        parts.append(u.query)
+        parts.extend(v for _, v in parse_qsl(u.query))
+    return parts
+
+
+RPC_URLS = parse_rpc_urls(BSC_RPC_URL, PUBLIC_BSC_RPC)
+
+# 已知密钥（RPC Key、BOT_TOKEN）。urllib3 的报错只带路径（"with url: /bsc/<key>"），光给 URL 打码不够，
+# 所以出现在任何位置都替换掉。长的先换，避免短的先命中一部分。
+_SECRETS = sorted(
+    {s for url in RPC_URLS for s in _url_secrets(url) if len(s) >= 8} | ({BOT_TOKEN} if BOT_TOKEN else set()),
+    key=len,
+    reverse=True,
 )
+
+
+def redact(text: object) -> str:
+    """日志 / 报错打码：URL 里的 Key 换成 ***，已知密钥在任何位置出现也换成 ***。"""
+    out = mask_urls_in_text(str(text))
+    for secret in _SECRETS:
+        out = out.replace(secret, "***")
+    return out
+
+
+class RedactingFormatter(logging.Formatter):
+    """日志统一打码：RPC Key、BOT_TOKEN 不会出现在日志里（含 requests / httpx 的报错和 traceback）。"""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact(super().format(record))
+
+
+_log_handler = logging.StreamHandler()
+_log_handler.setFormatter(RedactingFormatter("%(asctime)s | %(levelname)s | %(name)s | %(message)s"))
+logging.basicConfig(level=getattr(logging, LOG_LEVEL, logging.INFO), handlers=[_log_handler])
 logger = logging.getLogger("bsc-ido-bot")
 
 
@@ -91,16 +189,124 @@ def ensure_parent_dir(file_path: str) -> None:
 
 if not BOT_TOKEN:
     raise RuntimeError("缺少 BOT_TOKEN 环境变量")
-if not BSC_RPC_URL:
-    raise RuntimeError("缺少 BSC_RPC_URL 环境变量")
 
 ensure_parent_dir(DB_PATH)
 
-w3 = Web3(Web3.HTTPProvider(BSC_RPC_URL, request_kwargs={"timeout": 30}))
-if w3.is_connected():
-    logger.info("BSC RPC 连接成功: %s", BSC_RPC_URL)
-else:
-    logger.warning("BSC RPC 暂时无法连接，机器人将继续启动，RPC 恢复后自动工作: %s", BSC_RPC_URL)
+
+# =========================
+# RPC 连接：多个 RPC 按顺序用，出错自动切换
+# =========================
+def make_web3(url: str) -> Web3:
+    # exception_retry_configuration=None：web3 默认对 HTTP 错误 / 超时重试 5 次，RPC 坏了（Key 被停用、
+    # 宕机）时每个请求都要拖很久才报错。这里不重试、直接报错，交给每轮扫描的重试和自动切换。
+    provider = Web3.HTTPProvider(
+        url,
+        request_kwargs={"timeout": RPC_TIMEOUT},
+        exception_retry_configuration=None,
+    )
+    instance = Web3(provider)
+    # 只读、不发交易，去掉 validation 中间件：否则每次 eth_call 前都会多发一次 eth_chainId，
+    # 白占公共 RPC 的限流额度。真实 chainId 由 probe_chain_id() 主动核对。
+    try:
+        instance.middleware_onion.remove("validation")
+    except Exception:
+        pass
+    return instance
+
+
+rpc_index = 0
+w3 = make_web3(RPC_URLS[rpc_index])
+rpc_switches = 0  # 自动切换次数
+last_rpc_switch: Optional[Tuple[str, str, str]] = None  # (从哪个, 切到哪个, 原因)
+rpc_fail_streak = 0  # 扫描连续失败的轮数（读最新区块 / eth_getLogs 出错）
+last_rpc_error: Optional[str] = None
+
+
+def current_rpc_label() -> str:
+    return mask_rpc_url(RPC_URLS[rpc_index])
+
+
+def rpc_error_message(err: BaseException) -> str:
+    """
+    取 RPC 报错里有用的部分并打码：节点返回的 JSON-RPC error（message + code）、HTTP 状态码和响应内容
+    （如 Ankr 的 401 API key disabled），其余用异常文本。
+    """
+    msg: Optional[str] = None
+    rpc_response = getattr(err, "rpc_response", None)
+    if isinstance(rpc_response, dict) and isinstance(rpc_response.get("error"), dict):
+        error = rpc_response["error"]
+        if error.get("message"):
+            code = error.get("code")
+            msg = f"{error['message']} (code {code})" if code is not None else str(error["message"])
+    if msg is None:
+        response = getattr(err, "response", None)
+        status = getattr(response, "status_code", None)
+        if status is not None:
+            body = (getattr(response, "text", "") or "").strip()
+            msg = f"HTTP {status}" + (f": {body[:200]}" if body else "")
+    if msg is None:
+        msg = str(err) or type(err).__name__
+    return redact(msg)[:300]
+
+
+def switch_rpc(reason: str) -> bool:
+    """换到列表里的下一个 RPC；列表只有一个时返回 False。"""
+    global w3, rpc_index, rpc_switches, last_rpc_switch
+    if len(RPC_URLS) < 2:
+        return False
+    old_label = current_rpc_label()
+    rpc_index = (rpc_index + 1) % len(RPC_URLS)
+    w3 = make_web3(RPC_URLS[rpc_index])
+    rpc_switches += 1
+    last_rpc_switch = (old_label, current_rpc_label(), reason)
+    logger.warning("⚠️ RPC %s 不可用（%s），已自动改用 %s", old_label, reason, current_rpc_label())
+    return True
+
+
+def note_rpc_failure(action: str, err: BaseException) -> None:
+    """扫描时 RPC 出错：记一轮失败（本轮游标不前进），连续 RPC_FAIL_SWITCH 轮就换下一个 RPC。"""
+    global rpc_fail_streak, last_rpc_error
+    rpc_fail_streak += 1
+    detail = rpc_error_message(err)
+    last_rpc_error = f"{action}：{detail}"
+    logger.error(
+        "%s 失败（%s，连续 %d 轮），本轮游标不前进: %s", action, current_rpc_label(), rpc_fail_streak, detail
+    )
+    if rpc_fail_streak >= RPC_FAIL_SWITCH and switch_rpc(last_rpc_error):
+        rpc_fail_streak = 0
+
+
+def note_rpc_ok() -> None:
+    """扫描一轮成功：清掉失败计数。"""
+    global rpc_fail_streak, last_rpc_error
+    if last_rpc_error is not None:
+        logger.info("RPC %s 已恢复正常", current_rpc_label())
+    rpc_fail_streak = 0
+    last_rpc_error = None
+
+
+def probe_chain_id() -> int:
+    """向当前 RPC 真正查一次 chainId（同时也是连通性检查）。"""
+    return int(w3.eth.chain_id)
+
+
+def pick_working_rpc() -> Optional[int]:
+    """
+    启动时按顺序挑第一个能用的 RPC，返回它的 chainId。
+    全都连不上返回 None：机器人照常启动（命令可用），扫描时会继续重试、轮换。
+    """
+    global last_rpc_error
+    for i in range(len(RPC_URLS)):
+        try:
+            chain_id = probe_chain_id()
+            last_rpc_error = None
+            return chain_id
+        except Exception as e:
+            last_rpc_error = rpc_error_message(e)
+            logger.error("RPC %s 不可用: %s", current_rpc_label(), last_rpc_error)
+            if i < len(RPC_URLS) - 1:
+                switch_rpc(last_rpc_error)
+    return None
 
 
 # =========================
@@ -470,29 +676,25 @@ async def check_admin(update: Update) -> bool:
 # =========================
 # 链上逻辑
 # =========================
-def mask_rpc_url(url: str) -> str:
-    """隐藏 RPC 地址中的 API key，只保留协议和域名，避免密钥泄露。"""
-    if not url:
-        return url
-    try:
-        parsed = urlparse(url)
-        if parsed.scheme and parsed.netloc:
-            return f"{parsed.scheme}://{parsed.netloc}/****"
-    except Exception:
-        pass
-    return "****"
+def hex0x(value: object) -> str:
+    """转成小写、带 0x 前缀的十六进制字符串（HexBytes / bytes / str 都行；hexbytes>=1.0 的 .hex() 不带 0x）。"""
+    if isinstance(value, (bytes, bytearray)):
+        return "0x" + bytes(value).hex()
+    s = str(value).lower()
+    return s if s.startswith("0x") else "0x" + s
 
 
 def get_latest_block() -> int:
     return int(w3.eth.block_number)
 
 
-def get_logs_for_address(address: str, from_block: int, to_block: int) -> list:
+def get_new_ido_logs(addresses: Sequence[str], from_block: int, to_block: int) -> list:
+    """一次 eth_getLogs 查多个地址的 NewIDOContract 事件（address 传数组），比每个地址各查一次省请求。"""
     return w3.eth.get_logs(
         {
             "fromBlock": from_block,
             "toBlock": to_block,
-            "address": checksum_address(address),
+            "address": [checksum_address(a) for a in addresses],
             "topics": [NEW_IDO_TOPIC],
         }
     )
@@ -531,7 +733,7 @@ def parse_ownership_transfers_from_receipt(receipt, ido_address: str) -> List[Tu
         topics = log.get("topics", [])
         if len(topics) < 3:
             continue
-        if topics[0].hex().lower() != OWNERSHIP_TRANSFERRED_TOPIC.lower():
+        if hex0x(topics[0]) != OWNERSHIP_TRANSFERRED_TOPIC:
             continue
         prev_owner = topic_to_address(topics[1])
         new_owner = topic_to_address(topics[2])
@@ -544,7 +746,7 @@ def parse_new_ido_log(log) -> Tuple[str, str, int, int]:
     if len(topics) < 2:
         raise ValueError("NewIDOContract 日志 topics 不完整")
     ido_address = topic_to_address(topics[1])
-    tx_hash = log["transactionHash"].hex()
+    tx_hash = hex0x(log["transactionHash"])
     block_number = int(log["blockNumber"])
     log_index = int(log["logIndex"])
     return ido_address, tx_hash, block_number, log_index
@@ -658,7 +860,7 @@ def _is_probable_erc20(address: str) -> Tuple[bool, Optional[str]]:
 
 
 def _selector(signature: str) -> str:
-    return "0x" + Web3.keccak(text=signature).hex()[:8]
+    return hex0x(Web3.keccak(text=signature))[:10]
 
 
 def _extract_addresses_from_input(input_data: str) -> List[str]:
@@ -799,7 +1001,7 @@ def extract_tx_extra_info(
     input_data = tx.get("input", "") if isinstance(tx, dict) else getattr(tx, "input", "")
     # web3.py 可能返回 HexBytes（bytes 子类），原始 RPC 返回 hex 字符串
     if isinstance(input_data, (bytes, bytearray)):
-        input_data = "0x" + input_data.hex()
+        input_data = hex0x(input_data)
     elif not isinstance(input_data, str):
         input_data = str(input_data)
     tx_from = str(tx.get("from", "")).lower() if isinstance(tx, dict) else str(getattr(tx, "from", "")).lower()
@@ -1000,7 +1202,7 @@ def analyze_tx_match_for_chat(chat_id: int, tx_hash: str) -> Tuple[bool, str]:
         topics = lg.get("topics", [])
         if not topics:
             continue
-        if topics[0].hex().lower() != NEW_IDO_TOPIC.lower():
+        if hex0x(topics[0]) != NEW_IDO_TOPIC:
             continue
         new_ido_seen += 1
         emitter = str(lg["address"]).lower()
@@ -1029,7 +1231,7 @@ def analyze_tx_match_for_chat(chat_id: int, tx_hash: str) -> Tuple[bool, str]:
             topics = lg.get("topics", [])
             if not topics:
                 continue
-            if topics[0].hex().lower() != NEW_IDO_TOPIC.lower():
+            if hex0x(topics[0]) != NEW_IDO_TOPIC:
                 continue
             emitter = str(lg["address"]).lower()
             w = watcher_map.get(emitter)
@@ -1229,6 +1431,37 @@ def render_notify_message(
 # =========================
 # 命令处理
 # =========================
+def rpc_failover_hint() -> str:
+    if len(RPC_URLS) > 1:
+        return f"扫描连续失败 {RPC_FAIL_SWITCH} 轮会自动换下一个 RPC（共 {len(RPC_URLS)} 个）。"
+    return "可以在 BSC_RPC_URL 里用逗号分隔多填几个 RPC 作为备用。"
+
+
+def rpc_unavailable_text(err: BaseException) -> str:
+    """命令里读最新区块失败时回给用户的提示（纯文本，RPC 地址和报错都已打码）。"""
+    return (
+        f"⚠️ RPC（{current_rpc_label()}）连接异常，无法获取最新区块：{rpc_error_message(err)}\n"
+        f"{rpc_failover_hint()}"
+    )
+
+
+def rpc_status_lines() -> List[str]:
+    """/status 里的 RPC 信息（HTML，地址和报错都已打码）。"""
+    lines = [
+        f"RPC：<code>{html.escape(current_rpc_label())}</code>"
+        + (f"（共 {len(RPC_URLS)} 个，出错自动切换）" if len(RPC_URLS) > 1 else "")
+    ]
+    if last_rpc_switch:
+        from_label, _, reason = last_rpc_switch
+        lines.append(
+            f"⚠️ 已自动切换 {rpc_switches} 次，最近从 <code>{html.escape(from_label)}</code> 切走：{html.escape(reason)}"
+        )
+    if last_rpc_error:
+        streak = f"（扫描已连续失败 {rpc_fail_streak} 轮）" if rpc_fail_streak else ""
+        lines.append(f"⚠️ 最近一次 RPC 出错{streak}：{html.escape(last_rpc_error)}")
+    return lines
+
+
 async def _check_whitelist(update: Update) -> bool:
     """检查白名单，不在白名单则忽略。返回 True 表示放行。"""
     user = update.effective_user
@@ -1287,8 +1520,8 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     try:
         latest = await asyncio.to_thread(get_latest_block)
     except Exception as e:
-        logger.exception("cmd_add: 获取最新区块失败 err=%s", e)
-        await update.message.reply_text(f"⚠️ RPC 连接异常，无法获取最新区块：{html.escape(str(e)[:200])}")
+        logger.error("cmd_add: 获取最新区块失败: %s", rpc_error_message(e))
+        await update.message.reply_text(rpc_unavailable_text(e))
         return
 
     start_from = max(latest - CONFIRMATIONS - DEFAULT_LOOKBACK, 0)
@@ -1461,8 +1694,8 @@ async def cmd_import(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     try:
         latest = await asyncio.to_thread(get_latest_block)
     except Exception as e:
-        logger.exception("cmd_import: 获取最新区块失败 err=%s", e)
-        await update.message.reply_text(f"⚠️ RPC 连接异常，无法获取最新区块：{html.escape(str(e)[:200])}")
+        logger.error("cmd_import: 获取最新区块失败: %s", rpc_error_message(e))
+        await update.message.reply_text(rpc_unavailable_text(e))
         return
 
     start_from = max(latest - CONFIRMATIONS - DEFAULT_LOOKBACK, 0)
@@ -1495,22 +1728,34 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not update.message:
         return
 
+    rpc_lines = "\n".join(rpc_status_lines())
     try:
         latest = await asyncio.to_thread(get_latest_block)
+        chain_id = await asyncio.to_thread(probe_chain_id)
     except Exception as e:
-        logger.exception("cmd_status: 获取最新区块失败 err=%s", e)
-        await update.message.reply_text(f"⚠️ RPC 连接异常，无法获取最新区块：{html.escape(str(e)[:200])}")
+        detail = rpc_error_message(e)
+        logger.error("cmd_status: 读取链上状态失败: %s", detail)
+        await update.message.reply_text(
+            "<b>机器人状态</b>\n"
+            f"{rpc_lines}\n"
+            f"❌ 读取链上状态失败：<code>{html.escape(detail)}</code>\n"
+            f"{html.escape(rpc_failover_hint())}",
+            parse_mode=ParseMode.HTML,
+        )
         return
 
     count = enabled_count()
+    chain_note = "（BSC）" if chain_id == 56 else " ⚠️ 不是 BSC 主网"
     await update.message.reply_text(
         "<b>机器人状态</b>\n"
-        f"RPC：<code>{html.escape(mask_rpc_url(BSC_RPC_URL))}</code>\n"
+        f"{rpc_lines}\n"
+        f"链：chainId <code>{chain_id}</code>{chain_note}\n"
         f"最新区块：<code>{latest}</code>\n"
         f"启用监控数量：<code>{count}</code>\n"
         f"扫描间隔：<code>{SCAN_INTERVAL}s</code>\n"
         f"确认块：<code>{CONFIRMATIONS}</code>\n"
         f"区块分片：<code>{BLOCK_CHUNK}</code>\n"
+        f"回扫区块：<code>{RESCAN_BLOCKS}</code>\n"
         f"数据库：<code>{html.escape(DB_PATH)}</code>",
         parse_mode=ParseMode.HTML,
     )
@@ -1526,8 +1771,8 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     try:
         latest = await asyncio.to_thread(get_latest_block)
     except Exception as e:
-        logger.exception("cmd_stats: 获取最新区块失败 err=%s", e)
-        await update.message.reply_text(f"⚠️ RPC 连接异常，无法获取最新区块：{html.escape(str(e)[:200])}")
+        logger.error("cmd_stats: 获取最新区块失败: %s", rpc_error_message(e))
+        await update.message.reply_text(rpc_unavailable_text(e))
         return
 
     lag = latest - stats["max_block"] if stats["max_block"] else 0
@@ -1667,7 +1912,7 @@ async def cmd_checktx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         ok, text = await asyncio.to_thread(analyze_tx_match_for_chat, update.effective_chat.id, tx_hash)
     except Exception as e:
         logger.exception("checktx 失败 tx=%s err=%s", tx_hash, e)
-        await update.message.reply_text(f"检查失败：{e}")
+        await update.message.reply_text(f"检查失败：{rpc_error_message(e)}")
         return
 
     await update.message.reply_text(
@@ -1687,7 +1932,7 @@ def debug_tx_parsing(tx_hash: str) -> str:
         tx = w3.eth.get_transaction(tx_hash)
         lines.append("\n✅ get_transaction 成功")
     except Exception as e:
-        lines.append(f"\n⚠️ get_transaction 失败：{html.escape(str(e)[:100])}")
+        lines.append(f"\n⚠️ get_transaction 失败：{html.escape(rpc_error_message(e)[:100])}")
         lines.append("尝试原始 RPC 兜底...")
         try:
             resp = w3.provider.make_request("eth_getTransactionByHash", [tx_hash])
@@ -1697,7 +1942,7 @@ def debug_tx_parsing(tx_hash: str) -> str:
             else:
                 lines.append("❌ 原始 RPC 返回空")
         except Exception as e2:
-            lines.append(f"❌ 原始 RPC 也失败：{html.escape(str(e2)[:100])}")
+            lines.append(f"❌ 原始 RPC 也失败：{html.escape(rpc_error_message(e2)[:100])}")
     if not tx:
         return "\n".join(lines)
 
@@ -1707,7 +1952,7 @@ def debug_tx_parsing(tx_hash: str) -> str:
 
     # 转换为字符串
     if isinstance(raw_input, (bytes, bytearray)):
-        input_data = "0x" + raw_input.hex()
+        input_data = hex0x(raw_input)
         lines.append("✅ 已从 bytes 转为 hex 字符串")
     elif isinstance(raw_input, str):
         input_data = raw_input
@@ -1749,20 +1994,20 @@ def debug_tx_parsing(tx_hash: str) -> str:
                 lines.append(f"    get_code: {'✅ 有代码' if has_code else '❌ 无代码'}（{len(code)} bytes）")
             except Exception as e:
                 lines.append(f"[{i}] <code>{html.escape(addr)}</code>")
-                lines.append(f"    get_code: ❌ 异常 {html.escape(str(e)[:80])}")
+                lines.append(f"    get_code: ❌ 异常 {html.escape(rpc_error_message(e)[:80])}")
                 continue
             # ERC20 检测
             try:
                 ok, readable_name = _is_probable_erc20(addr)
                 lines.append(f"    is_erc20: {'✅' if ok else '❌'}，name={html.escape(str(readable_name))}")
             except Exception as e:
-                lines.append(f"    is_erc20: ❌ 异常 {html.escape(str(e)[:80])}")
+                lines.append(f"    is_erc20: ❌ 异常 {html.escape(rpc_error_message(e)[:80])}")
             # 额外尝试 name()
             try:
                 name = _call_string_method(addr, _selector("name()"))
                 lines.append(f"    name(): <code>{html.escape(str(name))}</code>")
             except Exception as e:
-                lines.append(f"    name(): ❌ {html.escape(str(e)[:60])}")
+                lines.append(f"    name(): ❌ {html.escape(rpc_error_message(e)[:60])}")
 
     # 4) 兜底地址扫描
     lines.append("\n<b>--- _extract_addresses_from_input ---</b>")
@@ -1779,7 +2024,7 @@ def debug_tx_parsing(tx_hash: str) -> str:
                 skip_reason = " ← 是 tx.to，会跳过"
             lines.append(f"  <code>{html.escape(addr)}</code>{skip_reason}")
     except Exception as e:
-        lines.append(f"❌ 失败：{html.escape(str(e)[:80])}")
+        lines.append(f"❌ 失败：{html.escape(rpc_error_message(e)[:80])}")
 
     # 5) IDO 合约 getter 检测
     lines.append("\n<b>--- extract_ido_extra_info ---</b>")
@@ -1789,7 +2034,7 @@ def debug_tx_parsing(tx_hash: str) -> str:
         ido_address = None
         for lg in receipt.get("logs", []):
             topics = lg.get("topics", [])
-            if topics and topics[0].hex().lower() == NEW_IDO_TOPIC.lower():
+            if topics and hex0x(topics[0]) == NEW_IDO_TOPIC:
                 ido_address, _, _, _ = parse_new_ido_log(lg)
                 break
         if ido_address:
@@ -1801,11 +2046,11 @@ def debug_tx_parsing(tx_hash: str) -> str:
                 lines.append(f"  start_ts: <code>{ido_start}</code>")
                 lines.append(f"  end_ts: <code>{ido_end}</code>")
             except Exception as e:
-                lines.append(f"  ❌ 查询失败：{html.escape(str(e)[:80])}")
+                lines.append(f"  ❌ 查询失败：{html.escape(rpc_error_message(e)[:80])}")
         else:
             lines.append("未找到 NewIDOContract 事件")
     except Exception as e:
-        lines.append(f"❌ receipt 获取失败：{html.escape(str(e)[:80])}")
+        lines.append(f"❌ receipt 获取失败：{html.escape(rpc_error_message(e)[:80])}")
 
     return "\n".join(lines)
 
@@ -1826,7 +2071,7 @@ async def cmd_debugtx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         text = await asyncio.to_thread(debug_tx_parsing, tx_hash)
     except Exception as e:
         logger.exception("debugtx 失败 tx=%s err=%s", tx_hash, e)
-        await update.message.reply_text(f"调试失败：{e}")
+        await update.message.reply_text(f"调试失败：{rpc_error_message(e)}")
         return
     # 分段发送，避免超长
     if len(text) > 4000:
@@ -1847,120 +2092,158 @@ async def cmd_debugtx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 # =========================
 # 后台扫描任务
 # =========================
-async def scan_once(application: Application) -> None:
-    watchers = get_enabled_watchers()
-    if not watchers:
-        return
+async def fetch_ido_details(ido_address: str, tx_hash: str) -> dict:
+    """命中后补全通知内容：同交易的 OwnershipTransferred、创建参数里的代币 / 时间，IDO 合约 getter 兜底。"""
+    ownership_changes: List[Tuple[str, str]] = []
+    token_address: Optional[str] = None
+    token_name: Optional[str] = None
+    start_ts: Optional[int] = None
+    end_ts: Optional[int] = None
+    input_addresses: List[Tuple[int, str, Optional[str]]] = []
+    try:
+        receipt = await asyncio.to_thread(get_receipt, tx_hash)
+        ownership_changes = parse_ownership_transfers_from_receipt(receipt, ido_address)
+    except Exception as e:
+        logger.warning("receipt 解析失败 tx=%s err=%s", tx_hash, rpc_error_message(e))
+    try:
+        token_address, token_name, start_ts, end_ts, input_addresses = await asyncio.to_thread(
+            extract_tx_extra_info, tx_hash
+        )
+    except Exception as e:
+        logger.warning("tx input 解析失败 tx=%s err=%s", tx_hash, rpc_error_message(e))
+    try:
+        from_ido = await asyncio.to_thread(extract_ido_extra_info, ido_address)
+        token_address, token_name, start_ts, end_ts = merge_extra_info(
+            (token_address, token_name, start_ts, end_ts),
+            from_ido,
+        )
+    except Exception as e:
+        logger.warning("ido getter 解析失败 ido=%s tx=%s err=%s", ido_address, tx_hash, rpc_error_message(e))
+    return {
+        "ownership_changes": ownership_changes,
+        "token_address": token_address,
+        "token_name": token_name,
+        "start_ts": start_ts,
+        "end_ts": end_ts,
+        "input_addresses": input_addresses,
+    }
 
+
+async def notify_new_ido(
+    application: Application,
+    watcher: Watcher,
+    ido_address: str,
+    tx_hash: str,
+    block_number: int,
+    log_index: int,
+    details: dict,
+) -> None:
+    text = render_notify_message(
+        watcher=watcher,
+        ido_address=ido_address,
+        tx_hash=tx_hash,
+        block_number=block_number,
+        **details,
+    )
+    await application.bot.send_message(
+        chat_id=watcher.chat_id,
+        text=text,
+        parse_mode=ParseMode.HTML,
+        disable_web_page_preview=True,
+    )
+    mark_processed(watcher.id, tx_hash, log_index)
+    save_ido_history(
+        watcher_id=watcher.id,
+        chat_id=watcher.chat_id,
+        factory_address=watcher.address,
+        ido_address=ido_address,
+        tx_hash=tx_hash,
+        block_number=block_number,
+        log_index=log_index,
+        token_address=details["token_address"],
+        token_name=details["token_name"],
+        start_ts=details["start_ts"],
+        end_ts=details["end_ts"],
+    )
+    logger.info("发现新 IDO: factory=%s ido=%s tx=%s", watcher.address, ido_address, tx_hash)
+
+
+async def scan_once(application: Application) -> None:
+    # 每轮都先读最新区块：既是扫描上限，也是 RPC 健康检查（没有监控地址时也照样检查，坏了能及时切换）
     try:
         latest = await asyncio.to_thread(get_latest_block)
     except Exception as e:
-        logger.error("scan_once: 获取最新区块失败 err=%s", e)
+        note_rpc_failure("读取最新区块", e)
         return
 
     safe_latest = latest - CONFIRMATIONS
-    if safe_latest < 0:
+    pending = [w for w in get_enabled_watchers() if w.last_scanned_block < safe_latest]
+    if not pending:
+        note_rpc_ok()
         return
 
-    for watcher in watchers:
-        if watcher.last_scanned_block >= safe_latest:
-            continue
+    if MAX_CATCHUP_BLOCKS:
+        # 落后太多（RPC 长时间不可用、暂停很久后恢复）：只补扫最近 MAX_CATCHUP_BLOCKS 块，更早的积压跳过
+        floor = safe_latest - max(MAX_CATCHUP_BLOCKS, DEFAULT_LOOKBACK)
+        for w in pending:
+            if w.last_scanned_block < floor:
+                logger.warning(
+                    "监控 %s（chat %s）落后 %d 块，超过 MAX_CATCHUP_BLOCKS=%d，跳过更早的积压，从区块 %d 开始补扫",
+                    w.address,
+                    w.chat_id,
+                    safe_latest - w.last_scanned_block,
+                    MAX_CATCHUP_BLOCKS,
+                    floor + 1,
+                )
+                update_last_scanned_block(w.id, floor)
+                w.last_scanned_block = floor
 
-        start_block = watcher.last_scanned_block + 1
-        while start_block <= safe_latest:
-            end_block = min(start_block + BLOCK_CHUNK - 1, safe_latest)
+    # 每个监控本轮的起扫块：游标 + 1，再往回多扫 RESCAN_BLOCKS 块（补上次可能被没同步到的节点漏掉的日志）
+    scan_from: Dict[int, int] = {w.id: max(w.last_scanned_block + 1 - RESCAN_BLOCKS, 0) for w in pending}
+    start_block = min(scan_from.values())
+    while start_block <= safe_latest:
+        end_block = min(start_block + BLOCK_CHUNK - 1, safe_latest)
+        active = [w for w in pending if scan_from[w.id] <= end_block]
+        # 所有监控地址合并成一次 eth_getLogs（address 传数组），请求数不随地址数增加
+        addresses = sorted({w.address for w in active})
+        try:
+            logs = await asyncio.to_thread(get_new_ido_logs, addresses, start_block, end_block)
+        except Exception as e:
+            # 查询失败：本轮停在这里、游标不前进，下一轮从原位置重扫；连续失败会自动换 RPC
+            note_rpc_failure(f"eth_getLogs {start_block}-{end_block}", e)
+            return
+
+        for log in sorted(logs, key=lambda lg: (int(lg["blockNumber"]), int(lg["logIndex"]))):
             try:
-                logs = await asyncio.to_thread(get_logs_for_address, watcher.address, start_block, end_block)
-            except Web3RPCError as e:
-                logger.error(
-                    "扫描失败 watcher=%s blocks=%s-%s error=%s",
-                    watcher.address,
-                    start_block,
-                    end_block,
-                    e,
-                )
-                # 遇到 RPC 错误先退出本轮，避免错误推进游标
-                break
+                ido_address, tx_hash, block_number, log_index = parse_new_ido_log(log)
             except Exception as e:
-                logger.exception(
-                    "未知错误 watcher=%s blocks=%s-%s error=%s",
-                    watcher.address,
-                    start_block,
-                    end_block,
-                    e,
-                )
-                break
-
-            for log in logs:
+                logger.warning("NewIDOContract 日志解析失败: %s", e)
+                continue
+            emitter = str(log["address"]).lower()
+            targets = [
+                w
+                for w in active
+                if w.address_lc == emitter
+                and block_number >= scan_from[w.id]
+                and not is_processed(w.id, tx_hash, log_index)
+            ]
+            if not targets:
+                continue
+            # 同一个工厂可能被多个聊天监控：详情只查一次，各自推送
+            details = await fetch_ido_details(ido_address, tx_hash)
+            for watcher in targets:
                 try:
-                    ido_address, tx_hash, block_number, log_index = parse_new_ido_log(log)
-                    if is_processed(watcher.id, tx_hash, log_index):
-                        continue
-
-                    ownership_changes: List[Tuple[str, str]] = []
-                    token_address: Optional[str] = None
-                    token_name: Optional[str] = None
-                    start_ts: Optional[int] = None
-                    end_ts: Optional[int] = None
-                    input_addresses: List[Tuple[int, str, Optional[str]]] = []
-                    try:
-                        receipt = await asyncio.to_thread(get_receipt, tx_hash)
-                        ownership_changes = parse_ownership_transfers_from_receipt(receipt, ido_address)
-                    except Exception as e:
-                        logger.warning("receipt 解析失败 tx=%s err=%s", tx_hash, e)
-                    try:
-                        token_address, token_name, start_ts, end_ts, input_addresses = await asyncio.to_thread(
-                            extract_tx_extra_info, tx_hash
-                        )
-                    except Exception as e:
-                        logger.warning("tx input 解析失败 tx=%s err=%s", tx_hash, e)
-                    try:
-                        from_ido = await asyncio.to_thread(extract_ido_extra_info, ido_address)
-                        token_address, token_name, start_ts, end_ts = merge_extra_info(
-                            (token_address, token_name, start_ts, end_ts),
-                            from_ido,
-                        )
-                    except Exception as e:
-                        logger.warning("ido getter 解析失败 ido=%s tx=%s err=%s", ido_address, tx_hash, e)
-
-                    text = render_notify_message(
-                        watcher=watcher,
-                        ido_address=ido_address,
-                        tx_hash=tx_hash,
-                        block_number=block_number,
-                        ownership_changes=ownership_changes,
-                        token_address=token_address,
-                        token_name=token_name,
-                        start_ts=start_ts,
-                        end_ts=end_ts,
-                        input_addresses=input_addresses,
-                    )
-                    await application.bot.send_message(
-                        chat_id=watcher.chat_id,
-                        text=text,
-                        parse_mode=ParseMode.HTML,
-                        disable_web_page_preview=True,
-                    )
-                    mark_processed(watcher.id, tx_hash, log_index)
-                    save_ido_history(
-                        watcher_id=watcher.id,
-                        chat_id=watcher.chat_id,
-                        factory_address=watcher.address,
-                        ido_address=ido_address,
-                        tx_hash=tx_hash,
-                        block_number=block_number,
-                        log_index=log_index,
-                        token_address=token_address,
-                        token_name=token_name,
-                        start_ts=start_ts,
-                        end_ts=end_ts,
-                    )
-                    logger.info("发现新 IDO: factory=%s ido=%s tx=%s", watcher.address, ido_address, tx_hash)
+                    await notify_new_ido(application, watcher, ido_address, tx_hash, block_number, log_index, details)
                 except Exception as e:
                     logger.exception("处理日志失败 watcher=%s err=%s", watcher.address, e)
 
-            update_last_scanned_block(watcher.id, end_block)
-            start_block = end_block + 1
+        for w in active:
+            if end_block > w.last_scanned_block:
+                update_last_scanned_block(w.id, end_block)
+                w.last_scanned_block = end_block
+        start_block = end_block + 1
+
+    note_rpc_ok()
 
 
 async def scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2021,7 +2304,26 @@ def main() -> None:
     cleaned = cleanup_old_events()
     if cleaned:
         logger.info("启动清理：删除 %d 条孤儿记录", cleaned)
-    logger.info("机器人启动中... RPC=%s", BSC_RPC_URL)
+    # 按顺序挑第一个能用的 RPC：BSC_RPC_URL 的 Key 被停用 / 额度用完 / 宕机时自动换兜底，不会直接退出
+    chain_id = pick_working_rpc()
+    logger.info(
+        "RPC: %s%s",
+        current_rpc_label(),
+        f"（共 {len(RPC_URLS)} 个，出错自动切换）" if len(RPC_URLS) > 1 else "",
+    )
+    if chain_id is None:
+        logger.warning("chainId: 未知（RPC 暂时都连不上，扫描时会持续重试、轮换）")
+    else:
+        logger.info("chainId: %s", chain_id)
+        if chain_id != 56:
+            logger.warning("警告：当前 RPC 的 chainId 不是 56，可能不是 BSC 主网。")
+    logger.info(
+        "机器人启动中... 扫描间隔=%ss 确认块=%s 区块分片=%s 回扫=%s",
+        SCAN_INTERVAL,
+        CONFIRMATIONS,
+        BLOCK_CHUNK,
+        RESCAN_BLOCKS,
+    )
     app = build_app()
     app.run_polling(drop_pending_updates=True)
 
